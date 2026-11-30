@@ -12,6 +12,7 @@ import urllib.request
 from pathlib import Path
 from inference_lock import InferenceLease
 from service_endpoint import service_base
+from behavior_policy import behavior_policy_instruction
 
 BASE=service_base()
 API=BASE+"/v1/chat/completions"
@@ -64,7 +65,7 @@ def tesseract_ocr(path:Path,timeout=15):
     except subprocess.CalledProcessError as exc:return (exc.stdout or "")[:30000].strip()
 
 
-def analyze(path:Path,timeout=360,lease_path:Path|None=None,lease_held=False,cancel_event=None,slot_drain_timeout=5):
+def analyze(path:Path,timeout=360,lease_path:Path|None=None,lease_held=False,cancel_event=None,slot_drain_timeout=5,safety_policy=""):
     started=time.monotonic();budget=min(max(.1,float(timeout)),20.0);deadline=started+budget
     def remaining():
         left=deadline-time.monotonic()
@@ -89,6 +90,9 @@ def analyze(path:Path,timeout=360,lease_path:Path|None=None,lease_held=False,can
             "识别页面类别、最多4条重要可见文字（优先页面标题、列表/表格标题、订单号及状态）、最多1个主要页面元素、最多2个分类标签；每项用几个字简短表达。"
             "如果包含验证码、安全验证、人机校验、登录挑战或访问限制，needs_human_review=true；不要识别、转录或描述挑战内容。"
             "不要输出或推测账号、密钥等未显示内容。")
+    editable_policy=behavior_policy_instruction(safety_policy)
+    if editable_policy:prompt+="\n"+editable_policy
+    prompt+="\n固定识别要求：遇到验证码、安全验证、人机校验、登录挑战或访问限制时，必须标记 needs_human_review=true，不能因可编辑策略而跳过。"
     if local_ocr:prompt+=f"\n本地 OCR 引擎提取文字如下，可用于核对但需以图片为准：\n{local_ocr[:12000]}"
     payload={"model":"local","messages":[{"role":"user","content":[{"type":"text","text":prompt},{"type":"image_url","image_url":{"url":f"data:{mime};base64,{image}"}}]}],"temperature":0,"max_tokens":512,"thinking_budget_tokens":64,"stream":cancel_event is not None,"chat_template_kwargs":{"reasoning_effort":"none"},"response_format":{"type":"json_schema","json_schema":{"name":"visual_annotation","schema":SCHEMA,"strict":True}}}
     req=urllib.request.Request(API,json.dumps(payload,ensure_ascii=False).encode(),{"Content-Type":"application/json"})

@@ -12,6 +12,7 @@ import urllib.request
 from pathlib import Path
 
 from store import Store
+from settings_store import SettingsStore
 from vision_pipeline import analyze, wait_for_model_slot_idle, InferenceIsolationError as PipelineIsolationError
 from inference_lock import InferenceLease
 from service_endpoint import service_base
@@ -26,6 +27,7 @@ class InferenceIsolationError(PipelineIsolationError):
 class Worker:
     def __init__(self, root: Path, analysis_timeout: float = 20, cancel_grace: float = 5, lease_wait_timeout: float = 120):
         self.store = Store(root)
+        self.settings_store=SettingsStore(Path(root)/"settings")
         self.analysis_timeout=max(.1,float(analysis_timeout))
         self.cancel_grace=max(.1,float(cancel_grace))
         self.lease_wait_timeout=max(.1,float(lease_wait_timeout))
@@ -144,7 +146,9 @@ class Worker:
                 continue
             cancel_request=threading.Event();completed=threading.Event();result_queue=queue.Queue(maxsize=1)
             def execute_analysis():
-                try:result_queue.put((True,analyze(path,self.analysis_timeout,None,True,cancel_request)))
+                try:
+                    settings=self.settings_store.load()
+                    result_queue.put((True,analyze(path,self.analysis_timeout,None,True,cancel_request,safety_policy=settings.get("safety_policy",""))))
                 except BaseException as exc:result_queue.put((False,exc))
                 finally:completed.set()
             analysis_thread=threading.Thread(target=execute_analysis,name="pojia-vision-inference",daemon=True)

@@ -52,6 +52,19 @@ class SettingsStoreTests(unittest.TestCase):
             restored=store.rollback_to(base["revision"])
             self.assertEqual(restored["gpu_layers"],99)
 
+    def test_safety_policy_is_editable_versioned_diffable_and_rollbackable(self):
+        with tempfile.TemporaryDirectory() as td:
+            store=SettingsStore(Path(td));base=store.load()
+            first=store.save(dict(base,safety_policy="工作区内可以读写草稿"))
+            self.assertEqual(first["safety_policy"],"工作区内可以读写草稿")
+            second=store.save(dict(first,safety_policy="访问外部账号页面前先询问"))
+            self.assertIn("工作区内可以读写草稿",store.diff(first["revision"]))
+            restored=store.rollback_to(first["revision"])
+            self.assertEqual(restored["safety_policy"],"工作区内可以读写草稿")
+            self.assertGreater(restored["revision"],second["revision"])
+            with self.assertRaisesRegex(ValueError,"安全边界"):
+                store.save(dict(restored,safety_policy="x"*8001))
+
     def test_invalid_existing_file_is_preserved_until_valid_replacement(self):
         with tempfile.TemporaryDirectory() as td:
             store=SettingsStore(Path(td));store.root.mkdir(parents=True,exist_ok=True)

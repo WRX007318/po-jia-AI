@@ -78,3 +78,10 @@
 - **Reasoning 实测：**原桌面启动的 PA-002 Vulkan 服务仍为 PID 15928/父进程 `launch.pyw`，未停止。直接流式请求传入 `chat_template_kwargs.reasoning_effort=none`，64-token 上限在 25.76s 完成但结束原因 `length`；仅收到 reasoning_content、final content 为空，reasoning 约 2.61 tok/s，判失败/截断。不是最终答案，不计通过。
 - **资源/安全决策：**该用户窗口服务仍占 GPU 约8.4GiB、进程工作集约12GiB；不停止用户拥有的服务，也不并行装载测试模型。一个额外的由本轮启动的 b12774 Vulkan 加载实例曾停留在 health 503，随后仅停止该实例。Reasoning 对比、JSON/图像768px、CUDA 对比及完整阶段6–8矩阵仍未完成。
 - **回滚：**生产服务未替换，生产 runtime 未动；CUDA 文件不部署。保留 `D:\PoJiaAI\runtime-vulkan-b12774-backup` 与旧 INF 导出。选择性验证需由用户先关闭桌面“破甲 AI”窗口，或另安排低负载维护时段；不得擅杀其进程。
+
+## 2026-11-27 — Editable behavior safety policy
+
+- **决策：**把角色/行为设置中的安全边界改为可编辑的版本化配置，注入聊天、代码工作台、桌面视觉识别、独立视觉 Worker 和计算机 Agent 的模型请求；配置变化保存即在下一请求生效，并支持差异查看及回滚。
+- **边界：**可编辑内容只作为模型行为策略，不授权新增工具。计算机 Agent 的工具 schema、工作目录及窗口/进程范围、独立工具权限、逐项审批、急停和执行前校验继续由执行器单独强制。验证码/登录挑战及账号交易交人工处理仍是固定策略。此固定提示不声称执行器对页面语义做了额外硬拦截。
+- **验证：**`python -m unittest discover -s tests -v` 通过 69 项；`python -m compileall -q app tests` 及 `git diff --check` 通过。覆盖可编辑策略的保存、版本差异、指定回滚、长度校验和 Agent 固定边界。
+- **未验证：**桌面界面中的实际编辑/应用/回滚操作与模型端策略效果，等待用户稍后交还当前桌面会话；未启动或停止模型服务。

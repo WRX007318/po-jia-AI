@@ -14,6 +14,7 @@ DEFAULTS = {
     "revision": 0,
     "system_prompt": "你是破甲 AI，本地运行的中文助手。清楚区分已验证事实与推测；不要声称执行了未实际完成的操作。",
     "behavior_rules": "",
+    "safety_policy": "普通页面和本地授权工作区优先；检测到账号登录、安全验证、验证码、交易或资金操作时，先停止并交由用户处理。",
     "runtime_profile": "iq2_m_cuda",
     "gpu_layers": 99,
     "context_budget_tokens": 3072,
@@ -55,6 +56,9 @@ class SettingsStore:
         rules=merged["behavior_rules"]
         if not isinstance(rules,str) or len(rules)>8000:
             raise ValueError("行为规则必须为不超过 8000 个字符的文本")
+        safety=merged["safety_policy"]
+        if not isinstance(safety,str) or len(safety)>8000:
+            raise ValueError("安全边界必须为不超过 8000 个字符的文本")
         if merged["runtime_profile"] not in {"iq2_m_cuda","iq2_m_vulkan","iq3_s_cuda","iq3_s_vulkan"}:
             raise ValueError("推理配置必须选择 IQ2_M CUDA、IQ3_S CUDA 或 IQ3_S Vulkan")
         layers=merged["gpu_layers"]

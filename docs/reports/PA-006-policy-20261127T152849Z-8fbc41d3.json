@@ -1,0 +1,34 @@
+{
+  "run_id": "PA-006-policy-20261127T152849Z-8fbc41d3",
+  "created_utc": "2026-11-27T15:28:49Z",
+  "scope": "editable behavior safety policy",
+  "source_changes": [
+    "app/settings_store.py",
+    "app/behavior_policy.py",
+    "app/main.py",
+    "app/vision_pipeline.py",
+    "app/vision_worker.py",
+    "tests/test_settings_store.py",
+    "tests/test_behavior_policy.py",
+    "DECISIONS.md"
+  ],
+  "source_validation": {
+    "unittest_discover": "passed",
+    "tests_passed": 69,
+    "compileall_app_tests": "passed",
+    "git_diff_check": "passed"
+  },
+  "automated_coverage": [
+    "editable policy validation and 8000-character limit",
+    "version history, diff and specified rollback",
+    "editable policy does not grant computer-agent permissions",
+    "fixed executor scope and approval policy remains in prompt"
+  ],
+  "desktop_acceptance": "pending user handoff; current desktop session was not touched",
+  "model_behavior_acceptance": "pending real desktop inference",
+  "model_service": "not stopped or restarted",
+  "limitations": [
+    "Human handling for CAPTCHA/login challenges is a fixed model instruction; no page-semantic executor hard block is claimed.",
+    "Automated tests do not establish that a model will always follow the editable policy."
+  ]
+}
