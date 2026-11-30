@@ -58,6 +58,11 @@ class StoreWorkerTests(unittest.TestCase):
             self.assertEqual(task["status"],"completed")
             self.assertEqual(task["processed"],1)
             self.assertEqual(len(s.samples()),1)
+            timing_path=root/"logs"/"visual-stage-timings.jsonl"
+            timing=json.loads(timing_path.read_text(encoding="utf-8").splitlines()[0])
+            self.assertFalse(timing["deduplicated"])
+            self.assertIn("annotation_and_checkpoint_commit",timing["stage_seconds"])
+            self.assertNotIn("样本文字",timing_path.read_text(encoding="utf-8"))
 
     def test_pause_control_persists(self):
         with tempfile.TemporaryDirectory() as td:

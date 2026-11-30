@@ -48,6 +48,9 @@ class VisionStreamTests(unittest.TestCase):
     def test_complete_stream_requires_stop_and_done_marker(self):
         result=self.call_stream(sse_response())
         self.assertEqual(result["raw"],ANNOTATION)
+        self.assertIn("image_read_encode_seconds",result["timings"])
+        self.assertIn("inference_and_slot_drain_seconds",result["timings"])
+        self.assertLess(result["timings"]["total_seconds"],20)
         with self.assertRaisesRegex(IncompleteVisualResponse,"length"):
             self.call_stream(sse_response(finish="length"))
         with self.assertRaisesRegex(IncompleteVisualResponse,"DONE"):
@@ -81,6 +84,22 @@ class VisionStreamTests(unittest.TestCase):
         with patch("app.vision_pipeline.tesseract_ocr",return_value=""),patch("app.vision_pipeline.urllib.request.urlopen",side_effect=urlopen):
             with self.assertRaisesRegex(RuntimeError,"身份发生变化"):
                 analyze(FIXTURE,timeout=20,cancel_event=threading.Event())
+
+    def test_editable_safety_policy_reaches_visual_model_request(self):
+        props=JsonResponse({"model_path":"D:/fixture/Inkling-2-Mini-Uncensored-AD-IQ2_M.gguf"})
+        response=sse_response();slots=JsonResponse([{"is_processing":False}]);requests=[]
+        def urlopen(url,*_args,**_kwargs):
+            if hasattr(url,"full_url"):
+                requests.append(url);return response
+            if str(url).endswith("/props"):return props
+            if str(url).endswith("/slots"):return slots
+            raise AssertionError(f"unexpected URL: {url}")
+        with patch("app.vision_pipeline.tesseract_ocr",return_value=""),patch("app.vision_pipeline.urllib.request.urlopen",side_effect=urlopen):
+            result=analyze(FIXTURE,timeout=20,cancel_event=threading.Event(),safety_policy="本次只处理已授权的普通页面")
+        body=json.loads(requests[0].data)
+        prompt=body["messages"][0]["content"][0]["text"]
+        self.assertIn("本次只处理已授权的普通页面",prompt)
+        self.assertIn("json_schema_validation_seconds",result["timings"])
 
 
 if __name__=="__main__":unittest.main()

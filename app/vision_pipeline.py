@@ -67,6 +67,7 @@ def tesseract_ocr(path:Path,timeout=15):
 
 def analyze(path:Path,timeout=360,lease_path:Path|None=None,lease_held=False,cancel_event=None,slot_drain_timeout=5,safety_policy=""):
     started=time.monotonic();budget=min(max(.1,float(timeout)),20.0);deadline=started+budget
+    timings={}
     def remaining():
         left=deadline-time.monotonic()
         if left<=0:raise TimeoutError("OCR、视觉推理及结果校验总耗时超过 20 秒")
@@ -82,9 +83,9 @@ def analyze(path:Path,timeout=360,lease_path:Path|None=None,lease_held=False,can
     if cancel_event and cancel_event.is_set():raise InterruptedError("视觉推理已取消")
     ext=path.suffix.lower();mime={".png":"image/png",".jpg":"image/jpeg",".jpeg":"image/jpeg",".webp":"image/webp",".bmp":"image/bmp"}.get(ext)
     if not mime:raise ValueError("不支持的图片类型")
-    model_name=loaded_model_name()
-    image=base64.b64encode(path.read_bytes()).decode("ascii")
-    local_ocr=tesseract_ocr(path,timeout=min(15,remaining()))
+    stage=time.monotonic();model_name=loaded_model_name();timings["model_identity_check_seconds"]=time.monotonic()-stage
+    stage=time.monotonic();image=base64.b64encode(path.read_bytes()).decode("ascii");timings["image_read_encode_seconds"]=time.monotonic()-stage
+    stage=time.monotonic();local_ocr=tesseract_ocr(path,timeout=min(15,remaining()));timings["standard_ocr_seconds"]=time.monotonic()-stage
     if cancel_event and cancel_event.is_set():raise InterruptedError("视觉推理已取消")
     prompt=("对这张由用户授权提供的业务页面截图做 OCR 与页面元素标注。只返回符合 JSON Schema 的结果。"
             "识别页面类别、最多4条重要可见文字（优先页面标题、列表/表格标题、订单号及状态）、最多1个主要页面元素、最多2个分类标签；每项用几个字简短表达。"
@@ -97,6 +98,7 @@ def analyze(path:Path,timeout=360,lease_path:Path|None=None,lease_held=False,can
     payload={"model":"local","messages":[{"role":"user","content":[{"type":"text","text":prompt},{"type":"image_url","image_url":{"url":f"data:{mime};base64,{image}"}}]}],"temperature":0,"max_tokens":512,"thinking_budget_tokens":64,"stream":cancel_event is not None,"chat_template_kwargs":{"reasoning_effort":"none"},"response_format":{"type":"json_schema","json_schema":{"name":"visual_annotation","schema":SCHEMA,"strict":True}}}
     req=urllib.request.Request(API,json.dumps(payload,ensure_ascii=False).encode(),{"Content-Type":"application/json"})
     lease=(_OwnedInferenceLease(lease_path,budget) if lease_path and not lease_held else contextlib.nullcontext())
+    inference_started=time.monotonic()
     with lease:
         if cancel_event is None:
             try:
@@ -147,14 +149,20 @@ def analyze(path:Path,timeout=360,lease_path:Path|None=None,lease_held=False,can
                 # If we cannot prove the slot is idle, callers isolate the worker
                 # and retain their shared inference lease.
                 wait_for_model_slot_idle(slot_drain_timeout)
+    timings["inference_and_slot_drain_seconds"]=time.monotonic()-inference_started
     remaining()
+    validation_started=time.monotonic()
     result=json.loads(raw)
     _validate_schema(result)
+    timings["json_schema_validation_seconds"]=time.monotonic()-validation_started
     remaining()
     ocr=merge_ocr_text(local_ocr,result["visible_text"])
+    identity_started=time.monotonic()
     if loaded_model_name()!=model_name:raise RuntimeError("视觉推理期间活动模型身份发生变化；拒绝入库")
+    timings["model_identity_recheck_seconds"]=time.monotonic()-identity_started
     remaining()
-    return {"page_type":result["page_type"],"ocr":ocr,"elements":result["elements"],"labels":result["labels"],"needs_human_review":result["needs_human_review"],"model":model_name,"raw":result}
+    timings["total_seconds"]=time.monotonic()-started
+    return {"page_type":result["page_type"],"ocr":ocr,"elements":result["elements"],"labels":result["labels"],"needs_human_review":result["needs_human_review"],"model":model_name,"raw":result,"timings":timings}
 
 
 def _validate_schema(value):

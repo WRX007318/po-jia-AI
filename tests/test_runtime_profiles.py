@@ -1,6 +1,8 @@
 import tempfile
 import threading
 import unittest
+import json
+from unittest.mock import patch
 from pathlib import Path
 import sys
 
@@ -10,6 +12,28 @@ from inference_lock import InferenceLease
 
 
 class RuntimeProfileTests(unittest.TestCase):
+    def test_actual_service_flag_parser_handles_aliases_and_quoted_values(self):
+        command='llama-server.exe -m "D:\\PoJiaAI\\models\\IQ2_M model.gguf" -ngl 97 -c 4096 -t 4 --n-cpu-moe 0 --reasoning off --reasoning-budget 64'
+        self.assertEqual(Runtime._flag_value(command,["-ngl","--n-gpu-layers"]),"97")
+        self.assertEqual(Runtime._flag_value(command,["-c","--ctx-size"]),"4096")
+        self.assertEqual(Runtime._flag_value(command,["-m","--model"]),"D:\\PoJiaAI\\models\\IQ2_M model.gguf")
+        self.assertEqual(Runtime._flag_value(command,["--reasoning"]),"off")
+
+    def test_unknown_active_backend_is_not_reported_ready_or_started_twice(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);runtime=Runtime(root,root/"models")
+            (root/"runtime").mkdir();(root/"runtime"/"llama-server.exe").touch()
+            (root/"models").mkdir();runtime.model_path.touch();(root/"models"/"mmproj-Inkling-2-Mini-Uncensored-F16.gguf").touch()
+            props={"model_path":str(runtime.model_path),"modalities":{"vision":True},
+                   "default_generation_settings":{"n_ctx":runtime.context_size}}
+            with patch("app.runtime.check_model_dir",return_value=True),patch("app.runtime.urllib.request.urlopen") as request,patch.object(runtime,"actual_service_details",return_value={"verified":False}),patch("app.runtime.subprocess.Popen") as popen:
+                response=type("Response",(),{"status":200,"__enter__":lambda s:s,"__exit__":lambda *a:False,"read":lambda s:json.dumps(props).encode()})()
+                request.side_effect=[response,response,response,response]
+                self.assertEqual(runtime.status(),"unverified")
+                with self.assertRaisesRegex(RuntimeError,"身份与所选配置不匹配"):
+                    runtime.start()
+                popen.assert_not_called()
+
     def test_iq2_cuda_is_primary_and_rollbacks_are_explicit(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);runtime=Runtime(root,root/"models")

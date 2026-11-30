@@ -8,12 +8,12 @@ $venv = Join-Path $repo '.pa006-build-env'
 $python = Join-Path $venv 'Scripts\python.exe'
 
 if (-not (Test-Path -LiteralPath $python)) {
-  & py -3.11 -m venv $venv
+  $pyLauncher = Get-Command py.exe -ErrorAction SilentlyContinue
+  if (-not $pyLauncher) { throw '缺少 Python Launcher；请安装 Python 3.11 后再打包。' }
+  & $pyLauncher.Source -3.11 -m venv $venv
   if ($LASTEXITCODE -ne 0) { throw '无法创建 Python 3.11 打包环境。' }
 }
 
-& $python -m pip install --upgrade pip
-if ($LASTEXITCODE -ne 0) { throw '无法更新隔离打包环境中的 pip。' }
 & $python -m pip install -r (Join-Path $repo 'requirements-windows.txt') -r (Join-Path $repo 'requirements-build-windows.txt')
 if ($LASTEXITCODE -ne 0) { throw '安装 PyInstaller 或桌面 Agent 依赖失败。' }
 

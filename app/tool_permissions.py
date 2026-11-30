@@ -5,8 +5,9 @@ import os
 import tempfile
 from pathlib import Path
 
-TOOL_IDS=("list_windows","inspect_window","read_control_text","read_text","write_text","launch_app","click_control","type_text")
-DEFAULT_TOOL_IDS={"list_windows","inspect_window","read_control_text","read_text"}
+TOOL_IDS=("list_files","search_code","read_text","compare_text","write_text","apply_patch","run_task",
+          "list_windows","inspect_window","read_control_text","launch_app","click_control","type_text")
+DEFAULT_TOOL_IDS={"list_files","search_code","read_text","compare_text","list_windows","inspect_window","read_control_text"}
 
 class ToolPermissionsStore:
     def __init__(self,path:Path):self.path=Path(path)

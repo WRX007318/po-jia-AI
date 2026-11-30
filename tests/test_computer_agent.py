@@ -1,14 +1,44 @@
 import tempfile
 import threading
 import unittest
+import hashlib
+import time
+from unittest.mock import patch
 from pathlib import Path
 import sys
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"app"))
-from computer_agent import ComputerAgent, ToolRejected
+from computer_agent import ComputerAgent, ToolRejected, export_audit_log
 
 
 class ComputerAgentTests(unittest.TestCase):
+    def test_frozen_agent_never_uses_desktop_exe_as_python_interpreter(self):
+        with patch("computer_agent.sys.frozen",True,create=True), patch("computer_agent.sys._base_executable","",create=True), patch("computer_agent.shutil.which",return_value=None), patch.dict("computer_agent.os.environ",{"LOCALAPPDATA":""},clear=False):
+            with self.assertRaisesRegex(ToolRejected,"不会将 EXE 本身冒充为 Python"):
+                ComputerAgent._python_command()
+
+    def test_frozen_agent_prefers_installed_python_311_launcher(self):
+        class Result:
+            returncode=0
+            stdout="(3, 11)\n"
+        with patch("computer_agent.sys.frozen",True,create=True), patch("computer_agent.shutil.which",side_effect=lambda name:"py.exe" if name in {"py.exe","py"} else None), patch("computer_agent.subprocess.run",return_value=Result()) as run:
+            self.assertEqual(ComputerAgent._python_command(),["py.exe","-3.11"])
+            self.assertEqual(run.call_args.args[0], ["py.exe","-3.11","-c","import sys;print(sys.version_info[:2])"])
+
+    def test_audit_export_copies_original_without_overwriting_or_mutating_it(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);source=root/"protected.jsonl";destination=root/"exports"/"audit.jsonl"
+            source.write_bytes(b'{"event":"one"}\n')
+            original=source.read_bytes()
+            self.assertEqual(export_audit_log(source,destination),len(original))
+            self.assertEqual(destination.read_bytes(),original)
+            self.assertEqual(source.read_bytes(),original)
+            with self.assertRaisesRegex(ValueError,"不能覆盖"):
+                export_audit_log(source,source)
+            with self.assertRaisesRegex(ValueError,"20 MiB"):
+                export_audit_log(source,destination,max_bytes=1)
+            self.assertEqual(source.read_bytes(),original)
+
     def test_write_requires_one_time_explicit_approval_and_stays_in_workspace(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);agent=ComputerAgent(root);agent.begin_task()
@@ -163,6 +193,58 @@ class ComputerAgentTests(unittest.TestCase):
             with self.assertRaisesRegex(ToolRejected,"审计日志"):
                 agent.execute(ticket,approval_ticket=ticket)
             self.assertFalse((root/"approved.txt").exists())
+
+    def test_workspace_search_and_patch_are_scoped_hashed_and_backed_up(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);(root/"src").mkdir();target=root/"src"/"app.py";target.write_text("VALUE = 1\n",encoding="utf-8")
+            agent=ComputerAgent(root,allowed_actions={"list_files","search_code","read_text","compare_text","apply_patch"});agent.begin_task()
+            self.assertIn("src/app.py",agent.execute(agent.plan("list_files",{"path":"."}).id))
+            found=agent.execute(agent.plan("search_code",{"query":"VALUE","pattern":"*.py"}).id)
+            self.assertEqual((found[0]["path"],found[0]["line"]),("src/app.py",1))
+            digest=hashlib.sha256(target.read_bytes()).hexdigest()
+            args={"path":"src/app.py","expected_sha256":digest,"changes":[{"find":"VALUE = 1","replace":"VALUE = 2"}]}
+            plan=agent.plan("apply_patch",args);ticket=agent.approve(plan.id,True);result=agent.execute(ticket,approval_ticket=ticket)
+            self.assertTrue(result["verified"]);self.assertEqual(target.read_text(encoding="utf-8"),"VALUE = 2\n")
+            self.assertEqual((root/result["backup"]).read_text(encoding="utf-8"),"VALUE = 1\n")
+            with self.assertRaisesRegex(ToolRejected,"基准 SHA-256"):
+                agent.plan("apply_patch",args)
+
+    def test_run_task_uses_fixed_runner_and_requires_one_time_approval(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);script=root/"hello.py";script.write_text("print('agent-task-ok')\n",encoding="utf-8")
+            agent=ComputerAgent(root,allowed_actions={"run_task"});agent.begin_task()
+            plan=agent.plan("run_task",{"runner":"python_script","target":"hello.py","timeout_seconds":10})
+            with self.assertRaisesRegex(ToolRejected,"审批"):
+                agent.execute(plan.id)
+            ticket=agent.approve(plan.id,True);result=agent.execute(ticket,approval_ticket=ticket)
+            self.assertEqual((result["exit_code"],result["output"].strip()),(0,"agent-task-ok"))
+            with self.assertRaisesRegex(ToolRejected,"执行白名单"):
+                agent.plan("run_task",{"runner":"raw_shell","target":"whoami","timeout_seconds":10})
+
+    def test_approved_runner_ticket_expires_when_source_tree_changes(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);script=root/"test_demo.py";script.write_text("print('old')\n",encoding="utf-8")
+            agent=ComputerAgent(root,allowed_actions={"run_task"});agent.begin_task()
+            plan=agent.plan("run_task",{"runner":"python_unittest","target":".","timeout_seconds":20});ticket=agent.approve(plan.id,True)
+            script.write_text("print('changed after approval')\n",encoding="utf-8")
+            with self.assertRaisesRegex(ToolRejected,"审批与计划失效"):
+                agent.execute(ticket,approval_ticket=ticket)
+            self.assertEqual(agent.steps,0)
+
+    def test_pausing_kills_the_owned_child_process_tree(self):
+        if not hasattr(__import__("subprocess"),"CREATE_NEW_PROCESS_GROUP"):
+            self.skipTest("Windows process-group cancellation behavior")
+        # The cancel event is checked by the actual bounded runner between process polls.
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);script=root/"wait.py";script.write_text("import time\ntime.sleep(5)\n",encoding="utf-8")
+            agent=ComputerAgent(root,allowed_actions={"run_task"});agent.begin_task()
+            plan=agent.plan("run_task",{"runner":"python_script","target":"wait.py","timeout_seconds":10});ticket=agent.approve(plan.id,True)
+            errors=[]
+            def execute():
+                try:agent.execute(ticket,approval_ticket=ticket)
+                except Exception as exc:errors.append(str(exc))
+            worker=threading.Thread(target=execute);worker.start();time.sleep(.3);agent.pause();worker.join(5)
+            self.assertFalse(worker.is_alive());self.assertTrue(any("暂停或急停" in item for item in errors));self.assertEqual(agent.state,"paused")
 
     def test_approval_ticket_is_consumed_once_under_concurrent_execute(self):
         with tempfile.TemporaryDirectory() as td:

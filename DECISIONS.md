@@ -85,3 +85,21 @@
 - **边界：**可编辑内容只作为模型行为策略，不授权新增工具。计算机 Agent 的工具 schema、工作目录及窗口/进程范围、独立工具权限、逐项审批、急停和执行前校验继续由执行器单独强制。验证码/登录挑战及账号交易交人工处理仍是固定策略。此固定提示不声称执行器对页面语义做了额外硬拦截。
 - **验证：**`python -m unittest discover -s tests -v` 通过 69 项；`python -m compileall -q app tests` 及 `git diff --check` 通过。覆盖可编辑策略的保存、版本差异、指定回滚、长度校验和 Agent 固定边界。
 - **未验证：**桌面界面中的实际编辑/应用/回滚操作与模型端策略效果，等待用户稍后交还当前桌面会话；未启动或停止模型服务。
+
+## 2026-11-30 — PA-006-REV03 delivery hardening
+
+- **基线：**开发分支从远端 `5e2d8b5` 继续；上一阶段策略变更已通过 GitHub API 发布到该分支。机器为 RTX 3060、Studio 621.40；现有 IQ2_M CUDA 4096 服务健康，空闲 GPU 10,614 MiB，超过 10,500 MiB 上限。桌面有两个旧版本窗口，快捷方式指向 Python 3.15 的源码启动器；数据目录有 4 条持久化草稿、8 个会话、20 条消息，视觉任务为空。保留所有草稿与数据。
+- **决策：**正式 EXE 在版本化发布目录安装；改桌面入口前备份旧 `.lnk`，附回滚脚本；移除构建时无条件更新 pip，使用隔离环境中固定依赖。模型状态页新增真实 props 与监听进程信息校验，避免只展示所选配置冒充实际后端。受保护审计日志可查看并安全复制导出，但不能覆盖源文件。
+- **视觉观测：**给识别成功路径添加图片读/编码、OCR、模型身份检查、请求/槽位排空、Schema 校验、数据库事务和推理队列等待阶段计时；日志仅记录 run/task ID、样本 SHA256 与耗时，不记录图片路径、OCR 或页面内容。
+- **资源决策：**WDDM 最新观测 10,614 MiB 超限。此前归因中 NVIDIA Overlay 占显存较多；本轮不关闭用户其他软件或改系统设置。模型卸载比例测试需在当前 app 的“停止并释放资源”正常停止后进行，参数范围优先尝试 99/97/95，保持 4096 context、4线程及当前 Q8 KV；每次仅单服务。
+- **未决真机验收：**行为配置在实际模型回答中的变化、20轮/2000字、取消/恢复、隔离 Notepad Agent、权限撤销/急停、真实普通软件页面视觉准确性与入库、8组后端/量化性能矩阵和正式 EXE 双击重启，均须逐项记录。没有用户授权普通业务页面图像时只用既有脱敏/合成样本并明确限制。
+
+## 2026-11-30 — PA-008 chat-driven local Agent
+
+- The chat Agent uses strict JSON decisions and the existing `ComputerAgent` executor. Each mutating operation remains a separate immutable approval; enabled tool IDs are enforced by the executor, independent of editable behavior prompts.
+- Repeated identical tool/action arguments are suppressed before executor dispatch. The real local model repeated `read_text` after successful reads, so the desktop run is recorded as incomplete rather than synthesized as success. The guard preserves a resumable draft and prevents an identical retry from producing another side effect.
+- A packaged EXE must not treat itself as a Python interpreter. Approved Python tasks use a verified Python 3.11 launcher/interpreter or fail closed.
+- The fixed-runner and approval flow is not an OS sandbox. An approved Python/Node/PowerShell program may still have the user's OS-level filesystem/network access. Do not describe workspace scoping or a child process as a security boundary; stronger Windows restricted-token/AppContainer isolation remains unverified.
+- Follow-up: the model ignored a new calculator task because a saved checkpoint overrode current chat history. New turns now use current history; only explicit resume reuses the execution checkpoint. A real follow-up reached an empty authorized directory but the 768-token Agent response limit truncated the code-bearing JSON before any write. Agent generation now reserves up to 1536 tokens (bounded by context), with unit coverage.
+- Unique real run: `PA008-20261130T153845Z-RPT1`. Automated checks now pass 87/87 and the updated desktop/Worker onedir build succeeds. The newer budget has not yet passed a full desktop task in this environment. RTX 3060 VRAM observed 10,764 MiB, above the 10,500 MiB ceiling. Current shortcut points to the versioned EXE recorded in the report.
+- Remaining formal PA-008 acceptance is incomplete: no calculator/project task completed from the latest EXE, and no new-task GUI authorization sequence could be run with the available desktop interaction adapter. Visual accuracy, offline functional tasks, revoke/emergency-stop, OS sandboxing, 20-turn and long-text acceptance also remain unverified. See `docs/acceptance/PA008-20261130T153845Z-RPT1.md`.

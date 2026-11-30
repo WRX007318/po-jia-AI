@@ -9,17 +9,38 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
+import sys
 import time
 import threading
+import tempfile
+import difflib
 from dataclasses import dataclass
 from pathlib import Path
 
 
 class ToolRejected(ValueError):
     pass
+
+
+def export_audit_log(source:Path,destination:Path,max_bytes=20_000_000):
+    """Atomically copy the protected audit chain without changing its source."""
+    source=Path(source).resolve(strict=True);destination=Path(destination).resolve()
+    if source==destination:raise ValueError("不能覆盖原始审计记录")
+    payload=source.read_bytes()
+    if len(payload)>max_bytes:raise ValueError("审计记录超过 20 MiB，暂不导出")
+    destination.parent.mkdir(parents=True,exist_ok=True)
+    fd,name=tempfile.mkstemp(prefix="audit-export-",suffix=".tmp",dir=destination.parent)
+    try:
+        with os.fdopen(fd,"wb") as handle:
+            handle.write(payload);handle.flush();os.fsync(handle.fileno())
+        os.replace(name,destination)
+    finally:
+        if os.path.exists(name):os.unlink(name)
+    return len(payload)
 
 
 @dataclass(frozen=True)
@@ -53,6 +74,11 @@ class OperationSpec:
 
 class ComputerAgent:
     ACTION_ARGS = {
+        "list_files": {"path"},
+        "search_code": {"query", "pattern"},
+        "compare_text": {"path", "proposed_text"},
+        "apply_patch": {"path", "expected_sha256", "changes"},
+        "run_task": {"runner", "target", "timeout_seconds"},
         "list_windows": set(),
         "inspect_window": {"window_id"},
         "read_control_text": {"window_id","selector"},
@@ -63,7 +89,8 @@ class ComputerAgent:
         "type_text": {"window_id", "selector", "content"},
     }
     OPTIONAL_ARGS={"launch_app":{"document"},"click_control":{"control_type"},"type_text":{"control_type"},"read_control_text":{"control_type"}}
-    MUTATING = {"write_text", "launch_app", "click_control", "type_text"}
+    MUTATING = {"write_text", "apply_patch", "run_task", "launch_app", "click_control", "type_text"}
+    RUNNERS={"python_unittest","python_pytest","python_script","node_test","node_script","powershell_script","pyinstaller"}
 
     def __init__(self, workspace: Path, max_steps: int = 20, checkpoint_path: Path | None = None, allowed_actions=None):
         self.workspace = Path(workspace).resolve(strict=True)
@@ -132,7 +159,7 @@ class ComputerAgent:
 
     def pause(self):
         if self.state!="running":return False
-        self.state="paused";self.plans.clear();self.approved.clear();self.plan_expiry.clear();self._audit("task_paused",{});self._save_checkpoint();return True
+        self.cancel_requested=True;self.state="paused";self.plans.clear();self.approved.clear();self.plan_expiry.clear();self._audit("task_paused",{});self._save_checkpoint();return True
 
     def resume(self):
         if self.state not in {"paused","failed"}:return False
@@ -258,12 +285,32 @@ class ComputerAgent:
             with path.open("rb") as f:
                 for block in iter(lambda:f.read(1024*1024),b""):h.update(block)
             bound["app"]=(str(path),st.st_size,st.st_mtime_ns,h.hexdigest())
-        if action in {"read_text","write_text"}:
+        if action in {"read_text","write_text","apply_patch"}:
             path=self._workspace_path(args["path"],allow_missing=action=="write_text")
             if path.exists():
                 st=path.stat();h=hashlib.sha256(path.read_bytes()).hexdigest()
                 bound["file"]=(str(path),st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,h)
             else:bound["file"]=(str(path),None)
+        if action=="run_task":
+            self._validate_runner(args)
+            target=self._workspace_path(args["target"],allow_directory=True)
+            if target.is_file():
+                st=target.stat();bound["runner_target"]=(str(target),st.st_size,st.st_mtime_ns,hashlib.sha256(target.read_bytes()).hexdigest())
+            else:
+                blocked={".git",".venv","venv","node_modules","__pycache__","dist","build","secrets","credentials"}
+                manifest=[];total=0
+                for current,dirs,files in os.walk(target,followlinks=False):
+                    current_path=Path(current);dirs[:]=[d for d in dirs if d.lower() not in blocked and not (current_path/d).is_symlink() and not getattr(current_path/d,"is_junction",lambda:False)()]
+                    for name in sorted(files):
+                        item=current_path/name
+                        if item.is_symlink() or getattr(item,"is_junction",lambda:False)():continue
+                        st=item.stat();total+=st.st_size
+                        if len(manifest)>=300 or total>100_000_000:raise ToolRejected("受审批任务的源码清单超过300个文件或100 MiB")
+                        digest=hashlib.sha256()
+                        with item.open("rb") as handle:
+                            for block in iter(lambda:handle.read(1024*1024),b""):digest.update(block)
+                        manifest.append((item.relative_to(target).as_posix(),st.st_size,st.st_mtime_ns,digest.hexdigest()))
+                bound["runner_target"]=(str(target),manifest)
         return hashlib.sha256(json.dumps(bound,sort_keys=True,ensure_ascii=False,default=list).encode("utf-8")).hexdigest()
 
     def _expire_plans(self):
@@ -328,7 +375,7 @@ class ComputerAgent:
             self._save_checkpoint()
         except Exception as exc:
             self._audit("operation_failed",{"plan_id":plan.id,"action":plan.action,"step":self.steps,"error_type":type(exc).__name__})
-            self.state="failed" if not self.cancel_requested else "stopped"
+            if self.state!="paused":self.state="failed" if not self.cancel_requested else "stopped"
             self._save_checkpoint()
             raise
         finally:
@@ -338,6 +385,26 @@ class ComputerAgent:
         return result
 
     def _describe(self, action: str, args: dict) -> str:
+        if action=="list_files":
+            root=self._workspace_path(args["path"],allow_missing=True)
+            if root.exists() and not root.is_dir():raise ToolRejected("目录查询路径必须为文件夹")
+            return f"列出授权工作区目录：{root.relative_to(self.workspace) if root!=self.workspace else '.'}"
+        if action=="search_code":
+            if not isinstance(args["query"],str) or not args["query"] or len(args["query"])>300:raise ToolRejected("代码搜索文本须为1–300字符")
+            if not isinstance(args["pattern"],str) or not re.fullmatch(r"[A-Za-z0-9_*?.-]{1,40}",args["pattern"]):raise ToolRejected("文件匹配模式无效")
+            return f"在授权工作区内搜索文本：{args['query'][:80]}；文件模式 {args['pattern']}"
+        if action=="compare_text":
+            target=self._workspace_path(args["path"])
+            if not isinstance(args["proposed_text"],str) or len(args["proposed_text"].encode("utf-8"))>1_000_000:raise ToolRejected("差异预览文本不能超过1 MiB")
+            return f"生成文件差异预览：{target.relative_to(self.workspace)}"
+        if action=="apply_patch":
+            target=self._workspace_path(args["path"])
+            self._validate_patch_args(args)
+            if hashlib.sha256(target.read_bytes()).hexdigest()!=args["expected_sha256"]:raise ToolRejected("补丁的基准 SHA-256 已变化；请重新读取文件")
+            return f"对授权文件应用精确文本补丁：{target.relative_to(self.workspace)}（先备份并校验基准哈希）"
+        if action=="run_task":
+            self._validate_runner(args)
+            return f"在授权工作区隔离进程中执行已批准任务：{args['runner']}；目标 {args['target']}；超时 {args['timeout_seconds']} 秒"
         if action in {"read_text", "write_text"}:
             target = self._workspace_path(args["path"], allow_missing=action == "write_text")
             if action == "write_text":
@@ -364,7 +431,7 @@ class ComputerAgent:
             return f"对本任务白名单窗口执行 {action}：{args.get('selector','读取控件树')}"
         return "读取本任务白名单窗口列表"
 
-    def _workspace_path(self, raw: str, allow_missing=False) -> Path:
+    def _workspace_path(self, raw: str, allow_missing=False,allow_directory=False) -> Path:
         if not isinstance(raw, str) or not raw.strip():
             raise ToolRejected("文件路径不能为空")
         candidate = Path(raw)
@@ -388,9 +455,117 @@ class ComputerAgent:
             target = candidate.resolve(strict=True)
         try:target.relative_to(self.workspace)
         except ValueError as exc:raise ToolRejected("路径越出已授权工作目录") from exc
+        if not allow_missing and allow_directory and target.is_dir():return target
         if not allow_missing and (not target.is_file() or target.stat().st_size > 1_000_000):
             raise ToolRejected("只支持不超过 1 MiB 的普通文本文件")
         return target
+
+    @staticmethod
+    def _validate_patch_args(args):
+        digest=args.get("expected_sha256")
+        if not isinstance(digest,str) or not re.fullmatch(r"[a-fA-F0-9]{64}",digest):raise ToolRejected("补丁必须携带64位基准 SHA-256")
+        changes=args.get("changes")
+        if not isinstance(changes,list) or not 1<=len(changes)<=30:raise ToolRejected("补丁必须包含1–30个精确替换项")
+        for item in changes:
+            if not isinstance(item,dict) or set(item)!={"find","replace"} or not all(isinstance(item[k],str) for k in item):raise ToolRejected("补丁替换项必须是 find/replace 文本")
+            if not item["find"] or len(item["find"].encode("utf-8"))>200_000 or len(item["replace"].encode("utf-8"))>200_000:raise ToolRejected("补丁文本为空或超过单项限制")
+
+    def _validate_runner(self,args):
+        if args.get("runner") not in self.RUNNERS:raise ToolRejected("运行器不在独立执行白名单")
+        seconds=args.get("timeout_seconds")
+        if not isinstance(seconds,int) or isinstance(seconds,bool) or not 1<=seconds<=300:raise ToolRejected("任务超时须为1–300秒")
+        target=args.get("target")
+        if not isinstance(target,str) or len(target)>200:raise ToolRejected("运行目标无效")
+        runner=args["runner"]
+        if runner in {"python_script","node_script","powershell_script"}:
+            path=self._workspace_path(target)
+            expected={"python_script":".py","node_script":".js","powershell_script":".ps1"}[runner]
+            if path.suffix.lower()!=expected:raise ToolRejected("脚本类型与所选运行器不匹配")
+        elif runner in {"python_unittest","python_pytest","pyinstaller"}:
+            path=self._workspace_path(target,allow_directory=True)
+            if not path.is_dir():raise ToolRejected("测试/构建目标必须是授权工作区内的目录")
+            if runner=="pyinstaller" and not list(path.glob("*.spec")) and not any((path/name).is_file() for name in ("main.py","launch.py","launch.pyw")):
+                raise ToolRejected("PyInstaller 目录缺少 spec 或明确 Python 入口")
+        elif runner=="node_test":
+            path=self._workspace_path(target,allow_directory=True)
+            if not path.is_dir() or not (path/"package.json").is_file():raise ToolRejected("Node 测试目标必须含 package.json")
+        else:raise ToolRejected("未知任务运行器")
+
+    def _run_task(self,args):
+        self._validate_runner(args);runner=args["runner"];target=args["target"];seconds=args["timeout_seconds"]
+        root=self._workspace_path(target,allow_directory=runner in {"python_unittest","python_pytest","node_test","pyinstaller"})
+        python=self._python_command() if runner in {"python_unittest","python_pytest","python_script","pyinstaller"} else None
+        if runner=="python_unittest":command=python+["-m","unittest","discover","-s",str(root),"-p","test*.py","-v"]
+        elif runner=="python_pytest":command=python+["-m","pytest","-q",str(root)]
+        elif runner=="python_script":command=python+["-I",str(root)]
+        elif runner=="node_test":command=[shutil.which("node") or "node","--test"]
+        elif runner=="node_script":command=[shutil.which("node") or "node",str(root)]
+        elif runner=="powershell_script":command=[shutil.which("pwsh") or shutil.which("powershell") or "powershell.exe","-NoProfile","-NonInteractive","-File",str(root)]
+        elif runner=="pyinstaller":
+            entry=next((root/name for name in ("launch.pyw","launch.py","main.py") if (root/name).is_file()),None)
+            if entry is None:raise ToolRejected("未找到 launch.pyw、launch.py 或 main.py")
+            command=python+["-m","PyInstaller","--noconfirm","--windowed","--onedir","--distpath",str(root/"dist"),"--workpath",str(root/"build"),str(entry)]
+        else:raise ToolRejected("运行器不在执行白名单")
+        env={key:os.environ[key] for key in ("PATH","SYSTEMROOT","WINDIR","TEMP","TMP","LOCALAPPDATA","USERPROFILE") if key in os.environ}
+        env.update({"PYTHONIOENCODING":"utf-8","PYTHONDONTWRITEBYTECODE":"1"})
+        creationflags=getattr(subprocess,"CREATE_NEW_PROCESS_GROUP",0)|getattr(subprocess,"CREATE_NO_WINDOW",0)
+        proc=subprocess.Popen(command,cwd=root if root.is_dir() else root.parent,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
+                              env=env,creationflags=creationflags)
+        chunks=[];captured=0;capture_limit=1_000_000
+        def capture():
+            nonlocal captured
+            while True:
+                block=proc.stdout.read(8192)
+                if not block:break
+                chunks.append(block);captured+=len(block)
+                while captured>capture_limit and chunks:
+                    removed=chunks.pop(0);captured-=len(removed)
+        reader=threading.Thread(target=capture,name="pojia-task-output",daemon=True);reader.start()
+        started=time.monotonic();timed_out=False;cancelled=False
+        while proc.poll() is None:
+            if self.cancel_requested:
+                cancelled=True;break
+            if time.monotonic()-started>=seconds:
+                timed_out=True;break
+            time.sleep(.05)
+        if timed_out or cancelled:
+            try:subprocess.run(["taskkill.exe","/PID",str(proc.pid),"/T","/F"],capture_output=True,timeout=5,check=False)
+            except Exception:proc.kill()
+        try:proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:proc.kill();proc.wait(timeout=3)
+        reader.join(3)
+        proc.stdout.close()
+        output=b"".join(chunks)[-12000:].decode("utf-8","replace")
+        if cancelled:raise ToolRejected("任务已暂停或急停；所属进程树已请求终止。\n"+output)
+        if timed_out:raise ToolRejected(f"任务超时（{seconds}s）；进程树已请求终止。\n{output}")
+        result={"runner":runner,"exit_code":proc.returncode,"timed_out":False,"output":output}
+        if proc.returncode!=0:raise ToolRejected(f"任务失败 exit={proc.returncode}\n{output}")
+        return result
+
+    @staticmethod
+    def _python_command():
+        """Return a real interpreter command; a frozen desktop EXE is never a Python CLI."""
+        if not getattr(sys,"frozen",False):return [sys.executable]
+        launcher=shutil.which("py.exe") or shutil.which("py")
+        if launcher:
+            try:
+                probe=subprocess.run([launcher,"-3.11","-c","import sys;print(sys.version_info[:2])"],capture_output=True,text=True,timeout=5,check=False)
+                if probe.returncode==0 and "(3, 11)" in probe.stdout:return [launcher,"-3.11"]
+            except (OSError,subprocess.SubprocessError):pass
+        candidates=[]
+        base=getattr(sys,"_base_executable",None)
+        if base:candidates.append(Path(base))
+        local=os.environ.get("LOCALAPPDATA")
+        if local:candidates.extend([Path(local)/"Programs"/"Python"/"Python311"/"python.exe",Path(local)/"Python"/"python.exe"])
+        command=shutil.which("python.exe") or shutil.which("python")
+        if command:candidates.append(Path(command))
+        for candidate in candidates:
+            if not candidate.is_file():continue
+            try:
+                probe=subprocess.run([str(candidate),"-c","import sys;print(sys.version_info[:2])"],capture_output=True,text=True,timeout=5,check=False)
+                if probe.returncode==0 and "(3, 11)" in probe.stdout:return [str(candidate)]
+            except (OSError,subprocess.SubprocessError):continue
+        raise ToolRejected("正式 EXE 的受控 Python 任务需要可用的 Python 3.11 运行时；未检测到兼容解释器，因此安全拒绝执行。该任务不会将 EXE 本身冒充为 Python。")
 
     @staticmethod
     def _process_image(pid: int) -> Path:
@@ -465,6 +640,59 @@ class ComputerAgent:
         return matches[0]
 
     def _run(self, action: str, args: dict):
+        if action=="list_files":
+            root=self._workspace_path(args["path"],allow_missing=True)
+            if not root.exists():return []
+            if not root.is_dir():raise ToolRejected("目录查询路径必须为文件夹")
+            blocked={".git",".venv","venv","node_modules","__pycache__","dist","build","secrets","credentials"}
+            rows=[]
+            for current,dirs,files in os.walk(root,followlinks=False):
+                current_path=Path(current);dirs[:]=[d for d in dirs if d.lower() not in blocked and not (current_path/d).is_symlink() and not getattr((current_path/d),"is_junction",lambda:False)()]
+                for name in sorted(files):
+                    path=current_path/name
+                    if path.is_symlink() or getattr(path,"is_junction",lambda:False)():continue
+                    rows.append(path.relative_to(self.workspace).as_posix())
+                    if len(rows)>=300:break
+                if len(rows)>=300:break
+            return rows
+        if action=="search_code":
+            query=args["query"];pattern=args["pattern"];blocked={".git",".venv","venv","node_modules","__pycache__","dist","build","secrets","credentials"};matches=[];inspected=0
+            for path in self.workspace.rglob(pattern):
+                try:relative=path.relative_to(self.workspace)
+                except ValueError:continue
+                if not path.is_file() or any(part.lower() in blocked for part in relative.parts) or path.is_symlink():continue
+                if path.stat().st_size>1_000_000:continue
+                inspected+=1
+                try:lines=path.read_text(encoding="utf-8").splitlines()
+                except (OSError,UnicodeError):continue
+                for number,line in enumerate(lines,1):
+                    if query.casefold() in line.casefold():matches.append({"path":relative.as_posix(),"line":number,"text":line[:240]})
+                    if len(matches)>=100:break
+                if inspected>=300 or len(matches)>=100:break
+            return matches
+        if action=="compare_text":
+            path=self._workspace_path(args["path"]);before=path.read_text(encoding="utf-8").splitlines(keepends=True);after=args["proposed_text"].splitlines(keepends=True)
+            relative=path.relative_to(self.workspace).as_posix()
+            return "".join(difflib.unified_diff(before,after,fromfile=relative,tofile=relative+" (proposed)"))[:30000]
+        if action=="apply_patch":
+            self._validate_patch_args(args);path=self._workspace_path(args["path"]);raw=path.read_bytes();digest=hashlib.sha256(raw).hexdigest()
+            if digest!=args["expected_sha256"]:raise ToolRejected("执行时发现文件已变化，拒绝应用过期补丁")
+            try:content=raw.decode("utf-8")
+            except UnicodeError as exc:raise ToolRejected("补丁目标不是 UTF-8 文本") from exc
+            for change in args["changes"]:
+                if content.count(change["find"])!=1:raise ToolRejected("每个补丁上下文必须且只能匹配一次；文件未修改")
+                content=content.replace(change["find"],change["replace"],1)
+            if len(content.encode("utf-8"))>1_000_000:raise ToolRejected("补丁结果超过1 MiB")
+            backup=path.with_name(path.name+f".pojia-backup-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}");shutil.copy2(path,backup)
+            temp=path.with_name(path.name+"."+secrets.token_hex(6)+".tmp")
+            try:
+                with temp.open("w",encoding="utf-8",newline="") as handle:handle.write(content);handle.flush();os.fsync(handle.fileno())
+                os.replace(temp,path)
+            finally:temp.unlink(missing_ok=True)
+            observed=path.read_bytes()
+            if observed!=content.encode("utf-8"):raise ToolRejected("补丁写入后校验失败")
+            return {"path":path.relative_to(self.workspace).as_posix(),"backup":backup.relative_to(self.workspace).as_posix(),"sha256":hashlib.sha256(observed).hexdigest(),"verified":True}
+        if action=="run_task":return self._run_task(args)
         if action == "list_windows":
             from pywinauto import Desktop
             result=[]

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -166,6 +167,8 @@ class Runtime:
         self.process = None
         self.base = service_base()
         self.log_path = root / "logs" / "llama-server.log"
+        self._process_details_checked=0.0
+        self._process_details_cache=None
 
     def set_profile(self, profile_id):
         if profile_id not in MODEL_PROFILES:
@@ -191,11 +194,59 @@ class Runtime:
                 props=json.load(r)
             expected=str(self.model_path)
             actual_context=props.get("default_generation_settings",{}).get("n_ctx")
-            return "ready" if (Path(props.get("model_path","")).resolve()==Path(expected).resolve()
-                                and props.get("modalities",{}).get("vision")
-                                and actual_context==self.context_size) else "foreign"
+            matches=(Path(props.get("model_path","")).resolve()==Path(expected).resolve()
+                     and props.get("modalities",{}).get("vision") and actual_context==self.context_size)
+            if matches:
+                details=self.actual_service_details(props)
+                if not details.get("verified"):return "unverified"
+                if details.get("backend")!=self.profile["backend"]:return "foreign"
+            return "ready" if matches else "foreign"
         except Exception:
             return "stopped" if not (self.process and self.process.poll() is None) else "loading"
+
+    @staticmethod
+    def _flag_value(command_line,flags):
+        pattern=r"(?:"+"|".join(re.escape(flag) for flag in flags)+r")\s+(?:\"([^\"]+)\"|(\S+))"
+        match=re.search(pattern,command_line or "",re.IGNORECASE)
+        return (match.group(1) or match.group(2)) if match else None
+
+    def actual_service_details(self,props=None):
+        """Read loaded model metadata and the process bound to the loopback port."""
+        if props is None:
+            try:
+                with urllib.request.urlopen(self.base+"/props",timeout=2) as response:props=json.load(response)
+            except Exception as exc:return {"verified":False,"error":f"模型属性不可读：{type(exc).__name__}"}
+        now=time.monotonic()
+        if now-self._process_details_checked>60:
+            try:
+                from urllib.parse import urlsplit
+                port=urlsplit(self.base).port
+                script=("$ErrorActionPreference='Stop';$c=Get-NetTCPConnection -LocalPort "+str(int(port))+
+                        " -State Listen -ErrorAction Stop | Where-Object {$_.LocalAddress -in @('127.0.0.1','::1')} | Select-Object -First 1;"
+                        "if($c){Get-CimInstance Win32_Process -Filter ('ProcessId = '+$c.OwningProcess) | "
+                        "Select-Object ProcessId,ExecutablePath,CommandLine | ConvertTo-Json -Compress}")
+                raw=subprocess.check_output(["powershell.exe","-NoProfile","-NonInteractive","-Command",script],
+                    text=True,encoding="utf-8",timeout=12,
+                    creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0)).strip()
+                self._process_details_cache=json.loads(raw) if raw else None
+            except Exception:self._process_details_cache=None
+            self._process_details_checked=now
+        process=self._process_details_cache
+        if not process:return {"verified":False,"model_path":props.get("model_path"),"context":props.get("default_generation_settings",{}).get("n_ctx"),"error":"无法核验监听服务的进程路径/命令行"}
+        exe=process.get("ExecutablePath") or ""
+        command=process.get("CommandLine") or ""
+        folder=Path(exe).parent
+        if (folder/"ggml-vulkan.dll").is_file() or "vulkan" in str(folder).lower():backend="Vulkan"
+        elif (folder/"ggml-cuda.dll").is_file():backend="CUDA"
+        else:backend="未知"
+        return {"verified":bool(backend!="未知"),"pid":process.get("ProcessId"),"executable":exe,"backend":backend,
+            "model_path":props.get("model_path"),"model_ftype":props.get("model_ftype"),
+            "context":props.get("default_generation_settings",{}).get("n_ctx"),
+            "gpu_layers":self._flag_value(command,["-ngl","--n-gpu-layers"]),
+            "cpu_moe":self._flag_value(command,["--n-cpu-moe"]),
+            "threads":self._flag_value(command,["-t","--threads"]),
+            "reasoning":self._flag_value(command,["--reasoning"]),
+            "reasoning_budget":self._flag_value(command,["--reasoning-budget"]) }
 
     def start(self, gpu_layers=None, context=None, threads=None):
         if not check_model_dir(self.profile["model"]):
@@ -207,10 +258,11 @@ class Runtime:
             raise FileNotFoundError(f"缺少 llama-server.exe：{exe}")
         if not model.exists() or not mmproj.exists():
             raise FileNotFoundError("模型或视觉投影文件尚未完整下载")
-        if self.status()=="ready":
+        current_status=self.status()
+        if current_status=="ready":
             return
-        if self.status()=="foreign":
-            raise RuntimeError("59871 端口已有其他模型服务，占用本地服务地址；已拒绝使用错误模型实例。")
+        if current_status in {"foreign","unverified"}:
+            raise RuntimeError("59871 端口已有服务，但实际模型/后端身份与所选配置不匹配或无法核验；已拒绝重复启动。")
         gpu_layers = self.profile["gpu_layers"] if gpu_layers is None else gpu_layers
         if not isinstance(gpu_layers,int) or isinstance(gpu_layers,bool) or not 1<=gpu_layers<=99:
             raise ValueError("GPU 卸载层数必须是 1–99 的整数")
@@ -228,6 +280,8 @@ class Runtime:
         log = self.log_path.open("ab", buffering=0)
         flags=getattr(subprocess,"CREATE_NO_WINDOW",0)|getattr(subprocess,"CREATE_NEW_PROCESS_GROUP",0)
         self.process = subprocess.Popen(args, cwd=exe.parent, stdout=log, stderr=subprocess.STDOUT, creationflags=flags)
+        self._process_details_cache={"ProcessId":self.process.pid,"ExecutablePath":str(exe),"CommandLine":subprocess.list2cmdline(args)}
+        self._process_details_checked=time.monotonic()
         deadline = time.time() + 240
         while time.time() < deadline:
             if self.process.poll() is not None:
@@ -250,6 +304,7 @@ class Runtime:
             except subprocess.TimeoutExpired:
                 raise TimeoutError("推理服务未响应正常停止信号；进程仍在运行，未强制终止。")
         self.process = None
+        self._process_details_cache=None;self._process_details_checked=0.0
 
     def cancel_active(self,timeout=3):
         response=getattr(self,"_active_response",None)

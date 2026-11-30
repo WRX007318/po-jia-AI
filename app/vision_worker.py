@@ -9,6 +9,7 @@ import signal
 import threading
 import time
 import urllib.request
+import uuid
 from pathlib import Path
 
 from store import Store
@@ -88,8 +89,10 @@ class Worker:
                     self.store.update_task(tid,status="stopped",checkpoint=checkpoint,success_checkpoint=checkpoint,current_image=str(p))
                     return
                 self.store.set_task_current_image(tid,p)
+                image_started=time.monotonic()
                 added, digest = self.store.import_image(p, source="授权本地目录")
-                row=self.store.sample(digest[:24])
+                import_seconds=time.monotonic()-image_started
+                lookup_started=time.monotonic();row=self.store.sample(digest[:24]);lookup_seconds=time.monotonic()-lookup_started
                 annotation=None
                 if row and not row["category"]:
                     # Keep in-progress image separate from the last committed one.
@@ -111,7 +114,16 @@ class Worker:
                             return
                 # Schema validation is performed in analyze(); annotation, unique
                 # task count and successful cursor now commit in one transaction.
+                commit_started=time.monotonic()
                 _,processed=self.store.commit_task_sample(tid,row["id"],p,annotation)
+                commit_seconds=time.monotonic()-commit_started
+                self._append_stage_timing({
+                    "run_id":"PA006-VISION-"+uuid.uuid4().hex[:12],"task_id":tid,
+                    "sample_sha256":digest,"deduplicated":not added,"model":(annotation or {}).get("model"),
+                    "stage_seconds":{"image_hash_import":import_seconds,"database_sample_lookup":lookup_seconds,
+                        "annotation_and_checkpoint_commit":commit_seconds,**((annotation or {}).get("timings") or {})},
+                    "result":"committed"
+                })
                 checkpoint=str(p)
                 self._active_checkpoint=checkpoint
                 if processed >= int(task["limit_count"]):
@@ -127,6 +139,13 @@ class Worker:
                 self.store.update_task(tid,status="error",error=f"{p.name}: {e}",processed=processed,checkpoint=checkpoint,success_checkpoint=checkpoint,current_image=str(p))
                 return
         self.store.update_task(tid,status="completed",checkpoint=checkpoint,success_checkpoint=checkpoint,current_image=None,error=None)
+
+    def _append_stage_timing(self,record):
+        """Write content-free visual latency attribution outside the task database."""
+        path=self.store.root.parent/"logs"/"visual-stage-timings.jsonl"
+        path.parent.mkdir(parents=True,exist_ok=True)
+        with path.open("a",encoding="utf-8",newline="\n") as handle:
+            handle.write(json.dumps(record,ensure_ascii=False,sort_keys=True)+"\n")
 
     def analyze_interruptible(self,path):
         queue_started=time.monotonic()
@@ -175,7 +194,9 @@ class Worker:
                     return None
                 if retry:continue
                 succeeded,value=result_queue.get_nowait()
-                if succeeded:return value
+                if succeeded:
+                    value.setdefault("timings",{})["shared_queue_wait_seconds"]=max(0,time.monotonic()-queue_started)
+                    return value
                 if isinstance(value,PipelineIsolationError):
                     self.fault_isolated=True;self.stop.clear();self._stop_worker=True;self._held_leases.append(lease);lease=None
                     raise InferenceIsolationError(str(value)) from value
