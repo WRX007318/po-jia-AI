@@ -5,6 +5,7 @@ from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"app"))
 from local_agent import (ConsecutiveToolCallGuard, checkpoint_last_tool,
     agent_token_budgets,decision_schema,select_agent_messages,tool_call_key,validate_decision)
+from computer_agent import ComputerAgent
 
 
 class LocalAgentSchemaTests(unittest.TestCase):
@@ -78,6 +79,15 @@ class LocalAgentSchemaTests(unittest.TestCase):
         schema=decision_schema({"run_task"})["oneOf"][1]["properties"]["args"]["properties"]["target"]
         self.assertEqual(schema["minLength"],1)
         self.assertEqual(schema["maxLength"],200)
+
+    def test_window_observation_and_input_tools_are_explicit_and_bounded(self):
+        actions={"observe_window","click_point","press_key"}
+        schema=decision_schema(actions)
+        self.assertEqual(set(ComputerAgent.ACTION_ARGS).intersection(actions),actions)
+        point=validate_decision({"kind":"tool","action":"click_point","args":{"window_id":123,"x":30,"y":40}},actions)
+        self.assertEqual(point["args"]["x"],30)
+        with self.assertRaises(ValueError):
+            validate_decision({"kind":"tool","action":"press_key","args":{"window_id":123,"key":"CTRL+ALT+DEL"}},actions)
 
 
 if __name__=="__main__":unittest.main()

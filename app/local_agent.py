@@ -21,9 +21,12 @@ def _args_schema(action):
         "run_task":{"runner":{"type":"string","enum":sorted(ComputerAgent.RUNNERS)},"target":{"type":"string","minLength":1,"maxLength":200},"timeout_seconds":{"type":"integer","minimum":1,"maximum":300}},
         "list_windows":{},
         "inspect_window":{"window_id":_integer()},
+        "observe_window":{"window_id":_integer()},
         "read_control_text":{"window_id":_integer(),"selector":_string(),"control_type":_nullable_string()},
         "launch_app":{"app_id":_string(),"document":_nullable_string()},
         "click_control":{"window_id":_integer(),"selector":_string(),"control_type":_nullable_string()},
+        "click_point":{"window_id":_integer(),"x":{"type":"integer","minimum":0,"maximum":10000},"y":{"type":"integer","minimum":0,"maximum":10000}},
+        "press_key":{"window_id":_integer(),"key":{"type":"string","enum":sorted(ComputerAgent.ALLOWED_KEYS)}},
         "type_text":{"window_id":_integer(),"selector":_string(),"content":_string(),"control_type":_nullable_string()},
     }
     fields=dict(common[action])
@@ -48,6 +51,12 @@ def validate_decision(value,enabled_actions):
     if set(value)!={"kind","action","args"} or value["action"] not in set(enabled_actions):raise ValueError("模型请求了未授权工具")
     required=ComputerAgent.ACTION_ARGS[value["action"]];optional=ComputerAgent.OPTIONAL_ARGS.get(value["action"],set())
     if not isinstance(value["args"],dict) or not required.issubset(value["args"]) or set(value["args"])-required-optional:raise ValueError("模型工具参数与注册的工具 schema 不匹配")
+    args=value["args"]
+    if value["action"]=="click_point":
+        for name in ("x","y"):
+            number=args[name]
+            if not isinstance(number,int) or isinstance(number,bool) or not 0<=number<=10000:raise ValueError("窗口客户区坐标无效")
+    if value["action"]=="press_key" and args["key"] not in ComputerAgent.ALLOWED_KEYS:raise ValueError("快捷键不在执行白名单")
     return value
 
 

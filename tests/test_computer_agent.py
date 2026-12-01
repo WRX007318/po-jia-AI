@@ -12,6 +12,22 @@ from computer_agent import ComputerAgent, ToolRejected, export_audit_log
 
 
 class ComputerAgentTests(unittest.TestCase):
+    def test_window_coordinate_and_key_actions_have_tight_validation(self):
+        ComputerAgent._validate_client_point(0,0)
+        ComputerAgent._validate_client_point(10000,10000)
+        for point in [(-1,0),(0,-1),(10001,0),(True,0),(0,1.5)]:
+            with self.subTest(point=point),self.assertRaises(ToolRejected):
+                ComputerAgent._validate_client_point(*point)
+        ComputerAgent._validate_key("CTRL+S")
+        for key in ["CTRL+ALT+DEL","arbitrary text","{ENTER}",""]:
+            with self.subTest(key=key),self.assertRaises(ToolRejected):ComputerAgent._validate_key(key)
+
+    def test_window_handles_must_be_observed_in_current_task_before_use(self):
+        agent=ComputerAgent.__new__(ComputerAgent)
+        agent.observed_windows={}
+        with self.assertRaisesRegex(ToolRejected,"先枚举窗口"):
+            agent._window(1)
+
     def test_frozen_agent_never_uses_desktop_exe_as_python_interpreter(self):
         with patch("computer_agent.sys.frozen",True,create=True), patch("computer_agent.sys._base_executable","",create=True), patch("computer_agent.shutil.which",return_value=None), patch.dict("computer_agent.os.environ",{"LOCALAPPDATA":""},clear=False):
             with self.assertRaisesRegex(ToolRejected,"不会将 EXE 本身冒充为 Python"):

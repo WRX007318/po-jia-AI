@@ -17,7 +17,7 @@ if (Test-Path -LiteralPath $packagedExe) {
   $appDataRoot = if ($env:POJIA_HOME) { $env:POJIA_HOME } else { 'D:\PoJiaAI' }
   $releaseRoot = Join-Path $appDataRoot 'desktop-app\releases'
   $releaseHash = (Get-FileHash -LiteralPath $packagedExe -Algorithm SHA256).Hash.ToLowerInvariant().Substring(0, 12)
-  $releaseName = "PA008-$releaseHash"
+  $releaseName = "PA009-$releaseHash"
   $releasePath = Join-Path $releaseRoot $releaseName
   $releaseExe = Join-Path $releasePath 'PoJiaAI.exe'
   if (-not (Test-Path -LiteralPath $releaseExe)) {

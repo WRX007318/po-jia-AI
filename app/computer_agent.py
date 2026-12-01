@@ -81,16 +81,20 @@ class ComputerAgent:
         "run_task": {"runner", "target", "timeout_seconds"},
         "list_windows": set(),
         "inspect_window": {"window_id"},
+        "observe_window": {"window_id"},
         "read_control_text": {"window_id","selector"},
         "read_text": {"path"},
         "write_text": {"path", "content"},
         "launch_app": {"app_id"},
         "click_control": {"window_id", "selector"},
+        "click_point": {"window_id", "x", "y"},
+        "press_key": {"window_id", "key"},
         "type_text": {"window_id", "selector", "content"},
     }
     OPTIONAL_ARGS={"launch_app":{"document"},"click_control":{"control_type"},"type_text":{"control_type"},"read_control_text":{"control_type"}}
-    MUTATING = {"write_text", "apply_patch", "run_task", "launch_app", "click_control", "type_text"}
+    MUTATING = {"write_text", "apply_patch", "run_task", "launch_app", "click_control", "click_point", "press_key", "type_text"}
     RUNNERS={"python_unittest","python_pytest","python_script","node_test","node_script","powershell_script","pyinstaller"}
+    ALLOWED_KEYS={"ENTER":"{ENTER}","TAB":"{TAB}","ESC":"{ESC}","CTRL+S":"^s","CTRL+A":"^a","CTRL+C":"^c","CTRL+V":"^v","CTRL+Z":"^z","CTRL+Y":"^y","CTRL+SHIFT+S":"^+s","ALT+F4":"%{F4}"}
 
     def __init__(self, workspace: Path, max_steps: int = 20, checkpoint_path: Path | None = None, allowed_actions=None):
         self.workspace = Path(workspace).resolve(strict=True)
@@ -101,8 +105,10 @@ class ComputerAgent:
         self.task_id = None
         self.state = "idle"
         self.checkpoint_path = Path(checkpoint_path) if checkpoint_path else None
+        self.inference_lock_path=(self.checkpoint_path.parent.parent/"inference.lock") if self.checkpoint_path else None
         self.cancel_requested = False
         self.apps: dict[str, Path] = {}
+        self.observed_windows: dict[int, tuple[int, str, int]] = {}
         self.plans: dict[str, Plan] = {}
         self.approved: dict[str,tuple] = {}
         self.plan_expiry: dict[str,float] = {}
@@ -153,21 +159,23 @@ class ComputerAgent:
 
     def begin_task(self):
         self.steps=0;self.plans.clear();self.approved.clear();self.plan_expiry.clear()
+        self.observed_windows.clear()
         self.task_id=secrets.token_urlsafe(12);self.state="running";self.cancel_requested=False
         self._audit("task_started",{"max_steps":self.max_steps})
         self._save_checkpoint()
 
     def pause(self):
         if self.state!="running":return False
-        self.cancel_requested=True;self.state="paused";self.plans.clear();self.approved.clear();self.plan_expiry.clear();self._audit("task_paused",{});self._save_checkpoint();return True
+        self.cancel_requested=True;self.state="paused";self.plans.clear();self.approved.clear();self.plan_expiry.clear();self.observed_windows.clear();self._audit("task_paused",{});self._save_checkpoint();return True
 
     def resume(self):
         if self.state not in {"paused","failed"}:return False
-        self.state="running";self.cancel_requested=False;self._audit("task_resumed",{});self._save_checkpoint();return True
+        self.state="running";self.cancel_requested=False;self.observed_windows.clear();self._audit("task_resumed",{});self._save_checkpoint();return True
 
     def stop(self):
         if self.state in {"idle","stopped","completed"}:return False
         self.cancel_requested=True;self.state="stopped";self.plans.clear();self.approved.clear();self.plan_expiry.clear()
+        self.observed_windows.clear()
         self._audit("emergency_stop",{});self._save_checkpoint();return True
 
     def complete_task(self):
@@ -202,6 +210,7 @@ class ComputerAgent:
             raise ToolRejected("只允许用户明确选择的现有 EXE 程序")
         app_id = secrets.token_urlsafe(8)
         self.apps[app_id] = exe
+        self.observed_windows.clear()
         return app_id
 
     def set_allowed_actions(self,actions):
@@ -215,6 +224,7 @@ class ComputerAgent:
         with self._gate_lock:
             if app_id not in self.apps:return False
             del self.apps[app_id];self.plans.clear();self.approved.clear();self.plan_expiry.clear()
+            self.observed_windows.clear()
             if self.state=="running":self.state="paused"
         self._audit("app_revoked",{"app_id_hash":hashlib.sha256(app_id.encode()).hexdigest()});self._save_checkpoint()
         return True
@@ -222,6 +232,7 @@ class ComputerAgent:
     def revoke_all(self):
         with self._gate_lock:
             self.apps.clear();self.plans.clear();self.approved.clear();self.plan_expiry.clear()
+            self.observed_windows.clear()
             self.cancel_requested=True
             if self.state=="running":self.state="paused"
         self._audit("all_apps_revoked",{});self._save_checkpoint()
@@ -242,7 +253,7 @@ class ComputerAgent:
         if len(self.plans)>=50:raise ToolRejected("待执行计划过多；请先执行或开始新任务")
         desc = self._describe(action, checked)
         window_identity=None
-        if action in {"inspect_window","read_control_text","click_control","type_text"}:
+        if action in {"inspect_window","observe_window","read_control_text","click_control","click_point","press_key","type_text"}:
             window_identity=self._window_identity(checked["window_id"])
         scope=self._scope_for(action,checked,window_identity)
         encoded=json.dumps(checked,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False)
@@ -358,7 +369,7 @@ class ComputerAgent:
                 approval=self.approved.get(approval_ticket)
                 if approval_ticket!=plan.id or not approval or approval[0]!=plan.id or approval[1]!=plan.binding:
                     raise ToolRejected("变更操作缺少绑定当前不可变计划参数的一次性审批")
-            current_window=self._window_identity(plan.args["window_id"]) if plan.action in {"inspect_window","read_control_text","click_control","type_text"} else None
+            current_window=self._window_identity(plan.args["window_id"]) if plan.action in {"inspect_window","observe_window","read_control_text","click_control","click_point","press_key","type_text"} else None
             if self._scope_for(plan.action,plan.args,current_window)!=plan.scope_fingerprint:raise ToolRejected("授权工作区、目标进程或对象状态已变化；审批与计划失效")
             self._describe(plan.action,plan.args)
             # Consume the approval atomically before entering the side-effecting executor.
@@ -422,12 +433,17 @@ class ComputerAgent:
             if args["document"] is not None:
                 self._workspace_path(args["document"])
             return f"启动白名单程序：{exe.name}"
-        if action in {"inspect_window", "read_control_text", "click_control", "type_text"}:
+        if action in {"inspect_window", "observe_window", "read_control_text", "click_control", "click_point", "press_key", "type_text"}:
             self._window(args["window_id"])
             if action == "type_text" and (not isinstance(args["content"], str) or len(args["content"]) > 10000):
                 raise ToolRejected("输入文本必须是字符串且不超过 10000 字符")
-            if action != "inspect_window" and (not isinstance(args["selector"], str) or not args["selector"].strip()):
+            if action not in {"inspect_window","observe_window","click_point","press_key"} and (not isinstance(args["selector"], str) or not args["selector"].strip()):
                 raise ToolRejected("控件 selector 不能为空")
+            if action=="click_point":self._validate_client_point(args["x"],args["y"])
+            if action=="press_key":self._validate_key(args["key"])
+            if action=="click_point":return f"点击本任务白名单窗口客户区坐标 ({args['x']}, {args['y']})"
+            if action=="press_key":return f"向本任务白名单窗口发送固定快捷键 {args['key']}"
+            if action=="observe_window":return "截取并使用当前加载视觉模型观察本任务白名单窗口（限时20秒）"
             return f"对本任务白名单窗口执行 {action}：{args.get('selector','读取控件树')}"
         return "读取本任务白名单窗口列表"
 
@@ -621,16 +637,23 @@ class ComputerAgent:
     def _window(self, window_id: int):
         if not isinstance(window_id, int) or isinstance(window_id, bool) or window_id <= 0:
             raise ToolRejected("window_id 必须为窗口句柄")
+        expected=self.observed_windows.get(window_id)
+        if expected is None:
+            raise ToolRejected("窗口句柄未出现在本任务最近一次 list_windows 结果中；请先枚举窗口，不能猜测句柄")
         try:
             from pywinauto import Desktop
             window = Desktop(backend="uia").window(handle=window_id)
             if not window.exists(timeout=1):raise ToolRejected("目标窗口已关闭")
             pid = window.element_info.process_id
             image = self._process_image(pid)
+            created=self._process_created(pid)
         except ToolRejected:raise
-        except Exception as exc:raise ToolRejected(f"UI Automation 无法连接目标窗口：{type(exc).__name__}") from exc
+        except Exception as exc:raise ToolRejected(f"UI Automation 无法连接目标窗口：{type(exc).__name__}: {exc}") from exc
         if image not in self.apps.values():
             raise ToolRejected("窗口所属程序不在本次任务白名单")
+        if (int(pid),str(image),created)!=expected:
+            self.observed_windows.pop(window_id,None)
+            raise ToolRejected("窗口进程身份已变化；请重新枚举窗口并重新规划")
         return window
 
     @staticmethod
@@ -644,6 +667,16 @@ class ComputerAgent:
                 matches.append(control)
         if len(matches)!=1:raise ToolRejected(f"控件需唯一匹配；当前匹配数 {len(matches)}")
         return matches[0]
+
+    @staticmethod
+    def _validate_client_point(x,y):
+        if any(not isinstance(value,int) or isinstance(value,bool) or value<0 or value>10000 for value in (x,y)):
+            raise ToolRejected("窗口客户区坐标必须是 0–10000 范围内的整数")
+
+    @classmethod
+    def _validate_key(cls,key):
+        if not isinstance(key,str) or key not in cls.ALLOWED_KEYS:
+            raise ToolRejected("键盘操作不在固定快捷键白名单")
 
     def _run(self, action: str, args: dict):
         if action=="list_files":
@@ -702,12 +735,17 @@ class ComputerAgent:
         if action == "list_windows":
             from pywinauto import Desktop
             result=[]
+            observed={}
             for window in Desktop(backend="uia").windows():
                 try:
-                    pid=window.element_info.process_id;image=self._process_image(pid)
+                    pid=int(window.element_info.process_id);image=self._process_image(pid)
                     if image in self.apps.values():
-                        result.append({"window_id":int(window.handle),"title":window.window_text()[:200],"process":image.name})
+                        handle=int(window.handle);created=self._process_created(pid)
+                        app_id=next(key for key,path in self.apps.items() if path==image)
+                        observed[handle]=(pid,str(image),created)
+                        result.append({"window_id":handle,"title":window.window_text()[:200],"process":image.name,"app_id":app_id})
                 except Exception:continue
+            self.observed_windows=observed
             return result
         if action == "read_text":
             path=self._workspace_path(args["path"])
@@ -743,7 +781,7 @@ class ComputerAgent:
             actual=self._process_image(process.pid)
             if actual!=exe:raise ToolRejected("启动进程路径与已批准的程序不一致")
             return {"pid":process.pid,"app":exe.name,"verified_path":str(actual)}
-        if action in {"inspect_window","read_control_text","click_control","type_text"}:
+        if action in {"inspect_window","observe_window","read_control_text","click_control","click_point","press_key","type_text"}:
             window=self._window(args["window_id"])
             if action=="inspect_window":
                 rows=[]
@@ -751,6 +789,29 @@ class ComputerAgent:
                     info=control.element_info
                     rows.append({"name":(info.name or "")[:160],"automation_id":(info.automation_id or "")[:120],"control_type":info.control_type})
                 return rows
+            if action=="observe_window":
+                try:
+                    image=window.capture_as_image()
+                    from io import BytesIO
+                    from PIL import Image
+                    from vision_pipeline import analyze
+                    buffer=BytesIO();image.save(buffer,format="PNG");raw=buffer.getvalue()
+                    temp_path=None
+                    try:
+                        with tempfile.NamedTemporaryFile(prefix="pojia-window-",suffix=".png",delete=False) as handle:
+                            handle.write(raw);temp_path=Path(handle.name)
+                        annotation=analyze(temp_path,timeout=20,lease_path=self.inference_lock_path)
+                    finally:
+                        if temp_path:
+                            try:temp_path.unlink(missing_ok=True)
+                            except OSError:pass
+                    return {"title":window.window_text()[:200],"width":image.width,"height":image.height,
+                            "screenshot_sha256":hashlib.sha256(raw).hexdigest(),"model":annotation["model"],
+                            "page_type":annotation["page_type"],"ocr_text":annotation["ocr"][:12000],
+                            "elements":annotation["elements"],"labels":annotation["labels"],
+                            "needs_human_review":annotation["needs_human_review"],"timings":annotation["timings"]}
+                except ToolRejected:raise
+                except Exception as exc:raise ToolRejected(f"窗口截图或 OCR 观察失败：{type(exc).__name__}") from exc
             selector=args["selector"]
             control_type=args.get("control_type")
             target=self._control(window,selector,control_type)
@@ -764,6 +825,15 @@ class ComputerAgent:
                 target.click_input()
                 refreshed=self._window(args["window_id"])
                 return {"clicked":selector,"window_still_verified":refreshed is not None}
+            if action=="click_point":
+                self._validate_client_point(args["x"],args["y"])
+                rect=window.client_rect();width=rect.right-rect.left;height=rect.bottom-rect.top
+                if args["x"]>=width or args["y"]>=height:raise ToolRejected("坐标超出目标窗口客户区")
+                window.set_focus();window.click_input(coords=(args["x"],args["y"]))
+                return {"clicked_client_point":[args["x"],args["y"]],"client_size":[width,height],"window_still_verified":self._window(args["window_id"]) is not None}
+            if action=="press_key":
+                self._validate_key(args["key"]);window.set_focus();window.type_keys(self.ALLOWED_KEYS[args["key"]],set_foreground=True)
+                return {"key":args["key"],"window_still_verified":self._window(args["window_id"]) is not None}
             if target.element_info.control_type!="Edit":raise ToolRejected("为避免按键序列注入，只允许向 Edit 控件写入纯文本")
             target.set_edit_text(args["content"])
             try:observed=target.get_value()
