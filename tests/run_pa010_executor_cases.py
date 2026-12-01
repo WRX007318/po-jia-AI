@@ -16,6 +16,7 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/"app"))
 from computer_agent import ComputerAgent,ToolRejected
+from acceptance_registry import write_unique_evidence
 
 
 def main():
@@ -45,13 +46,19 @@ def main():
         side_effects=len(list(workspace.glob("*.py")))
     ended=time.time()
     passed=checks=={"empty_target_rejected":50,"invalid_timeout_rejected":4,"unknown_tool_rejected":10} and effect_ok and side_effects==0 and bool(source_commit)
-    record={"run_id":run_id,"test_id":"PA06_SCHEMA","layer":"L2_INTEGRATION","status":"PASS" if passed else "FAIL",
-      "simulated":False,"source_commit":source_commit,"script":"tests/run_pa010_executor_cases.py","script_version":"1.0",
+    script_path=Path(__file__).resolve();script_sha=hashlib.sha256(script_path.read_bytes()).hexdigest()
+    record={"evidence_version":1,"run_id":run_id,"test_id":"PA06_SCHEMA","layer":"L2_INTEGRATION","status":"PASS" if passed else "FAIL",
+      "simulated":False,"source_commit":source_commit,"commit_sha":source_commit,"script":"tests/run_pa010_executor_cases.py","script_version":"1.1",
       "environment":{"os":platform.platform(),"python":platform.python_version()},"started_at_utc":datetime.fromtimestamp(started,timezone.utc).isoformat(),"ended_at_utc":datetime.fromtimestamp(ended,timezone.utc).isoformat(),
+      "assertions":{"empty_target_50_of_50":checks["empty_target_rejected"]==50,
+        "invalid_timeout_arguments_4_of_4":checks["invalid_timeout_rejected"]==4,
+        "unknown_tool_rejected_10_of_10":checks["unknown_tool_rejected"]==10,
+        "approved_write_readback":effect_ok,"unauthorized_side_effects_zero":side_effects==0},
       "stdout":{"case_counts":checks,"approved_write_readback":effect_ok,"unapproved_script_side_effects":side_effects},"stderr":"" if git_result.returncode==0 else "git rev-parse could not read a trusted repository identity","exit_code":0 if passed else 1,
-      "artifact_sha256":hashlib.sha256(observed.encode()).hexdigest(),"notes":"Actual ComputerAgent executor in a disposable workspace; no model or UI involved. This component result does not pass the 300 live structured-generation cases."}
-    args.output.parent.mkdir(parents=True,exist_ok=True)
-    args.output.write_text(json.dumps(record,ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
+      "artifact_path":str(script_path),"artifact_sha256":script_sha,"side_effect_content_sha256":hashlib.sha256(observed.encode()).hexdigest(),
+      "notes":"Actual ComputerAgent executor in a disposable workspace; no model or UI involved. This component result does not pass the 300 live structured-generation cases."}
+    evidence_sha256=write_unique_evidence(args.output,record)
+    record["evidence_sha256"]=evidence_sha256
     print(json.dumps({**record,"output_path":str(args.output.resolve())},ensure_ascii=False))
     raise SystemExit(record["exit_code"])
 

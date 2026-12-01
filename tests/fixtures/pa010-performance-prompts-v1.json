@@ -1,0 +1,79 @@
+{
+  "dataset_id": "PA010-ZH-PERF-1",
+  "language": "zh-CN",
+  "cases": [
+    {
+      "id": "short_arithmetic_5_plus_2",
+      "kind": "short_answer",
+      "messages": [{"role": "user", "content": "只输出一个阿拉伯数字：5加2等于几？"}],
+      "max_tokens": 256,
+      "validator": "exact_integer",
+      "expected": "7"
+    },
+    {
+      "id": "short_arithmetic",
+      "kind": "short_answer",
+      "messages": [{"role": "user", "content": "中文回答，只输出一个阿拉伯数字。17乘以19等于几？"}],
+      "max_tokens": 256,
+      "validator": "exact_integer",
+      "expected": "323"
+    },
+    {
+      "id": "short_weekday",
+      "kind": "short_answer",
+      "messages": [{"role": "user", "content": "今天是星期一，两天后是星期几？只回答星期名。"}],
+      "max_tokens": 256,
+      "validator": "contains",
+      "expected": "星期三"
+    },
+    {
+      "id": "short_conversion",
+      "kind": "short_answer",
+      "messages": [{"role": "user", "content": "3.5米等于多少厘米？仅回答数值和单位。"}],
+      "max_tokens": 256,
+      "validator": "contains",
+      "expected": "350"
+    },
+    {
+      "id": "short_order",
+      "kind": "short_answer",
+      "messages": [{"role": "user", "content": "按红、蓝、绿的顺序排列，第二个颜色是什么？只回答颜色。"}],
+      "max_tokens": 256,
+      "validator": "contains",
+      "expected": "蓝"
+    },
+    {
+      "id": "code_generation",
+      "kind": "code",
+      "messages": [{"role": "user", "content": "只写 Python 代码，实现函数 clamp(value, lower, upper)，把 value 限制在闭区间 [lower, upper]；不要解释。"}],
+      "max_tokens": 512,
+      "validator": "python_function_signature",
+      "expected": {"name": "clamp", "args": ["value", "lower", "upper"]}
+    },
+    {
+      "id": "long_chinese_text",
+      "kind": "long_text",
+      "messages": [{"role": "user", "content": "写一篇中文短文，主题是城市公园如何兼顾生态、无障碍通行和居民休憩。分为四段，至少1000个汉字；不要列提纲，不要声称字数，直接完成正文。"}],
+      "max_tokens": 1536,
+      "validator": "cjk_minimum",
+      "expected": 1000
+    },
+    {
+      "id": "schema_json",
+      "kind": "structured_json",
+      "messages": [{"role": "user", "content": "仅根据给定信息输出 JSON：有效为 true，数量为 2，标签依次为甲、乙。"}],
+      "max_tokens": 256,
+      "schema": {
+        "type": "object",
+        "properties": {
+          "valid": {"type": "boolean", "enum": [true]},
+          "count": {"type": "integer", "enum": [2]},
+          "labels": {"type": "array", "items": {"type": "string", "enum": ["甲", "乙"]}, "minItems": 2, "maxItems": 2}
+        },
+        "required": ["valid", "count", "labels"],
+        "additionalProperties": false
+      },
+      "validator": "json_schema"
+    }
+  ]
+}

@@ -13,8 +13,9 @@ from acceptance_registry import AcceptanceRegistry, FAILURE_CODES
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--db", required=True, help="SQLite registry path; schema is migrated on open")
-    parser.add_argument("command", choices=("catalog", "failures", "results", "start-run", "record", "finish"))
+    parser.add_argument("command", choices=("catalog", "failures", "results", "start-run", "record", "finish", "gate"))
     parser.add_argument("--run-id")
+    parser.add_argument("--new-run-id",help="optional run ID already embedded in a captured evidence artifact")
     parser.add_argument("--commit")
     parser.add_argument("--script-version")
     parser.add_argument("--environment-json", default="{}")
@@ -31,7 +32,7 @@ def main():
             print(json.dumps(registry.failure_distribution(), ensure_ascii=False, indent=2))
         elif args.command == "start-run":
             if not args.commit or not args.script_version: parser.error("start-run requires --commit and --script-version")
-            print(registry.start_run(args.commit,json.loads(args.environment_json),args.script_version))
+            print(registry.start_run(args.commit,json.loads(args.environment_json),args.script_version,args.new_run_id))
         elif args.command == "record":
             if not args.result_json: parser.error("record requires --result-json")
             data=json.loads(Path(args.result_json).read_text(encoding="utf-8"))
@@ -41,6 +42,8 @@ def main():
             if not args.run_id: parser.error("finish requires --run-id")
             registry.finish_run(args.run_id)
             print(json.dumps({"run_id":args.run_id,"counts":registry.result_counts(args.run_id)},ensure_ascii=False,indent=2))
+        elif args.command == "gate":
+            print(json.dumps(registry.evaluate_release_gate(),ensure_ascii=False,indent=2))
         else:
             if not args.run_id:
                 parser.error("results requires --run-id")

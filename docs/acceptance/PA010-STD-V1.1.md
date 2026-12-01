@@ -1,10 +1,33 @@
 # PA-010 STD V1.1 test catalog and evidence database
 
 `app/acceptance_registry.py` is the catalog and API. The migration is
-`app/migrations/001_acceptance_registry.sql`; `tests/pa010_acceptance_registry.py`
+`app/migrations/001_acceptance_registry.sql` plus additive integrity migration
+`app/migrations/002_evidence_integrity.sql`; `tests/pa010_acceptance_registry.py`
 is the reproducible CLI. It stores evidence and does not itself run or pass
 product acceptance. All stdout/stderr and notes must be redacted before they
 are sent to the registry.
+
+## R2 evidence and release controls
+
+- `record_result(PASS)` validates the evidence artifact itself, bound run ID,
+  test ID, layer, source commit, zero exit code, unsimulated provenance,
+  applicable true assertions, artifact path/hash, and (for L3/L4) a valid PE
+  executable with matching SHA-256 plus a named human PASS adjudicator.
+- L3/L4 cannot pass without every V1.1 assertion applicable to that test.
+  Simulated evidence cannot pass at any layer. A caller-supplied PASS label is
+  only a claim and never sufficient evidence.
+- Reports use a unique run ID and are written with exclusive file creation;
+  existing evidence paths are never overwritten. Tests, runs, catalog, release
+  blocker state and event histories are append-only. The one allowed run-state
+  transition is open to finished, exactly once.
+- The release gate independently revalidates all 17 latest mandatory formal
+  outcomes, evidence hashes and EXE identities, and refuses release while any
+  P0 blocker remains open. Registry/unit tests establish only registry trust,
+  not a product PASS.
+- The live inference fixture is a fixed, varied Chinese set (short factual
+  answers, code, long text and strict JSON). Each response carries its own
+  llama.cpp timing; shared cumulative metrics are not used. Truncation and
+  blocked resource cases stay in the evidence ledger.
 
 ## Test mapping
 
