@@ -176,6 +176,27 @@ class ComputerAgentTests(unittest.TestCase):
                 with self.assertRaisesRegex(ToolRejected,"工作目录"):
                     foreign.restore_checkpoint()
 
+    def test_terminal_checkpoint_is_preserved_but_starts_a_fresh_task(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);checkpoint=root/"agent.json";agent=ComputerAgent(root,checkpoint_path=checkpoint)
+            agent.begin_task();agent.steps=4;agent.complete_task();old_task=agent.task_id
+            restored=ComputerAgent(root,checkpoint_path=checkpoint)
+            self.assertFalse(restored.restore_checkpoint())
+            self.assertEqual(restored.state,"idle")
+            restored.begin_task()
+            self.assertEqual(restored.state,"running")
+            self.assertEqual(restored.steps,0)
+            self.assertNotEqual(restored.task_id,old_task)
+            self.assertEqual(__import__("json").loads(checkpoint.read_text(encoding="utf-8"))["task_id"],restored.task_id)
+
+    def test_checkpoint_with_unknown_state_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);checkpoint=root/"agent.json"
+            checkpoint.write_text(__import__("json").dumps({"workspace":str(root.resolve()),"state":"surprise"}),encoding="utf-8")
+            agent=ComputerAgent(root,checkpoint_path=checkpoint)
+            with self.assertRaisesRegex(ToolRejected,"状态无效"):
+                agent.restore_checkpoint()
+
     def test_audit_chain_detects_manual_tampering_and_records_approved_effect(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);checkpoint=root/"state"/"agent.json"

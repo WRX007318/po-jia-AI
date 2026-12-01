@@ -186,8 +186,18 @@ class ComputerAgent:
     def restore_checkpoint(self):
         if not self.checkpoint_path or not self.checkpoint_path.is_file():return False
         data=json.loads(self.checkpoint_path.read_text(encoding="utf-8"))
-        if data.get("workspace")!=str(self.workspace) or data.get("state") not in {"paused","failed","running"}:
-            raise ToolRejected("任务检查点与当前授权工作目录不符，或状态不可恢复")
+        if data.get("workspace")!=str(self.workspace):
+            raise ToolRejected("任务检查点与当前授权工作目录不符")
+        state=data.get("state")
+        if state in {"completed","idle"}:
+            # Terminal checkpoints are valid history but are not resumable.
+            # Let the caller begin a new task without deleting the old file
+            # before the new checkpoint is atomically persisted.
+            return False
+        if state=="stopped":
+            raise ToolRejected("任务状态不可恢复：急停任务不可自动恢复；请显式开始新任务")
+        if state not in {"paused","failed","running"}:
+            raise ToolRejected("任务检查点状态无效；拒绝恢复")
         self.task_id=data["task_id"];self.steps=int(data["steps"]);self.state="paused"
         self.cancel_requested=False;self.plans.clear();self.approved.clear();self.plan_expiry.clear()
         return True
