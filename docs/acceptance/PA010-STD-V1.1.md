@@ -2,7 +2,8 @@
 
 `app/acceptance_registry.py` is the catalog and API. The migration is
 `app/migrations/001_acceptance_registry.sql` plus additive integrity migration
-`app/migrations/002_evidence_integrity.sql`; `tests/pa010_acceptance_registry.py`
+`app/migrations/002_evidence_integrity.sql` and
+`app/migrations/003_release_candidate_attestation.sql`; `tests/pa010_acceptance_registry.py`
 is the reproducible CLI. It stores evidence and does not itself run or pass
 product acceptance. All stdout/stderr and notes must be redacted before they
 are sent to the registry.
@@ -16,14 +17,35 @@ are sent to the registry.
 - L3/L4 cannot pass without every V1.1 assertion applicable to that test.
   Simulated evidence cannot pass at any layer. A caller-supplied PASS label is
   only a claim and never sufficient evidence.
+- A reviewer name or `human_verdict` string is not an independent review.
+  L3/L4 also require a public GitHub Issue #5 comment fetched from the
+  canonical GitHub API, authored by the trusted project reviewer, with a
+  structured attestation binding the exact run, test, layer, source commit,
+  EXE SHA-256, evidence SHA-256, reviewer verification of the release artifact,
+  and observed execution. L4 additionally binds observed desktop interaction.
+  Missing or unavailable attestation fails closed.
+- Registry unit tests use an explicit test-mode registry and mocked review
+  source. Test-mode databases can never report release readiness; PE-shaped
+  fixtures and mocked reviewer responses are not product evidence.
 - Reports use a unique run ID and are written with exclusive file creation;
   existing evidence paths are never overwritten. Tests, runs, catalog, release
   blocker state and event histories are append-only. The one allowed run-state
   transition is open to finished, exactly once.
-- The release gate independently revalidates all 17 latest mandatory formal
-  outcomes, evidence hashes and EXE identities, and refuses release while any
-  P0 blocker remains open. Registry/unit tests establish only registry trust,
-  not a product PASS.
+- Review comment body format is the exact marker `PA010-REVIEW-ATTESTATION-V1`
+  on the first line, followed by one JSON object containing `verdict`,
+  `run_id`, `test_id`, `layer`, `commit_sha`, `exe_sha256`, `evidence_sha256`,
+  `release_artifact_verified: true`, `execution_observed: true`,
+  `evidence_reviewed: true`, and for L4 `desktop_interaction_observed: true`.
+  The GitHub API author must be `WRX007318`, and the comment must belong to
+  this repository's Issue #5. This is an explicit human approval tied to the
+  evidence digest; it does not assert code signing or imply approval by Codex.
+- The release gate requires one explicit candidate commit SHA and one candidate
+  EXE SHA-256. Every module must have passing L1, L2 and required final-layer
+  evidence on that exact commit; all L3/L4 results must use the same EXE hash.
+  It revalidates evidence and reviewer attestations and refuses release while
+  any P0 blocker remains open. PA17 does not assert that the gate itself passed;
+  the gate checks the other outcomes and P0 state, avoiding circular evidence.
+  Registry/unit tests establish only registry trust, not a product PASS.
 - The live inference fixture is a fixed, varied Chinese set (short factual
   answers, code, long text and strict JSON). Each response carries its own
   llama.cpp timing; shared cumulative metrics are not used. Truncation and
@@ -98,6 +120,7 @@ prior failures.
 python -m unittest tests.test_acceptance_registry -v
 python tests/pa010_acceptance_registry.py --db "$env:TEMP\pa010.sqlite3" catalog
 python tests/pa010_acceptance_registry.py --db "$env:TEMP\pa010.sqlite3" failures
+python tests/pa010_acceptance_registry.py --db "$env:TEMP\pa010.sqlite3" gate --candidate-commit <40-hex-sha> --candidate-exe-sha256 <64-hex-sha>
 ```
 
 Create a run with `start-run --commit <sha> --script-version <version>` and

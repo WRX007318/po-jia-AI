@@ -17,6 +17,8 @@ def main():
     parser.add_argument("--run-id")
     parser.add_argument("--new-run-id",help="optional run ID already embedded in a captured evidence artifact")
     parser.add_argument("--commit")
+    parser.add_argument("--candidate-commit",help="candidate source commit that every required L1/L2/formal result must bind")
+    parser.add_argument("--candidate-exe-sha256",help="single PE SHA-256 required across all L3/L4 results")
     parser.add_argument("--script-version")
     parser.add_argument("--environment-json", default="{}")
     parser.add_argument("--result-json", help="JSON object with record_result keyword fields")
@@ -43,7 +45,7 @@ def main():
             registry.finish_run(args.run_id)
             print(json.dumps({"run_id":args.run_id,"counts":registry.result_counts(args.run_id)},ensure_ascii=False,indent=2))
         elif args.command == "gate":
-            print(json.dumps(registry.evaluate_release_gate(),ensure_ascii=False,indent=2))
+            print(json.dumps(registry.evaluate_release_gate(args.candidate_commit,args.candidate_exe_sha256),ensure_ascii=False,indent=2))
         else:
             if not args.run_id:
                 parser.error("results requires --run-id")

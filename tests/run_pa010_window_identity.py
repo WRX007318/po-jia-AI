@@ -10,6 +10,7 @@ import datetime as dt
 import hashlib
 import json
 import platform
+import re
 import subprocess
 import sys
 import uuid
@@ -19,6 +20,7 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/"app"))
 from acceptance_registry import write_unique_evidence
+from window_identity_checks import correlate_capture,EXPECTED_CAPTURE_SOURCE
 
 user32=ctypes.WinDLL("user32",use_last_error=True)
 kernel32=ctypes.WinDLL("kernel32",use_last_error=True)
@@ -94,6 +96,8 @@ def main():
     parser.add_argument("--hwnd",required=True,type=lambda x:int(x,0))
     parser.add_argument("--cua-window-id",required=True,type=int)
     parser.add_argument("--cua-screenshot-id",required=True)
+    parser.add_argument("--cua-capture-time-utc",required=True,help="UTC timestamp supplied by the screenshot capture API")
+    parser.add_argument("--cua-screenshot-sha256",required=True,help="SHA-256 supplied by the screenshot capture API")
     parser.add_argument("--cua-capture-origin",required=True,help="x,y copied from the returned screenshot metadata")
     parser.add_argument("--cua-size",required=True,help="width,height copied from returned screenshot metadata")
     parser.add_argument("--cua-z-index",required=True,type=int)
@@ -108,6 +112,11 @@ def main():
     origin=[int(v.strip()) for v in args.cua_capture_origin.split(",")]
     size=[int(v.strip()) for v in args.cua_size.split(",")]
     if len(origin)!=2 or len(size)!=2:parser.error("capture origin and size must each contain two integers")
+    if not re.fullmatch(r"[0-9a-fA-F]{64}",args.cua_screenshot_sha256):parser.error("screenshot SHA-256 must contain 64 hex characters")
+    try:
+        capture_time=dt.datetime.fromisoformat(args.cua_capture_time_utc.replace("Z","+00:00"))
+        if capture_time.tzinfo is None:raise ValueError("capture timestamp must include a timezone")
+    except ValueError as exc:parser.error(f"invalid capture timestamp: {exc}")
     foreground=int(user32.GetForegroundWindow() or 0)
     expected=str(args.expected_exe.resolve()).casefold()
     matches=[];overlapping=[]
@@ -147,11 +156,22 @@ def main():
             else:uia={"available":False,"error":"UIA window does not exist"}
         except Exception as exc:uia={"available":False,"error_type":type(exc).__name__}
     foreground_record=window_record(foreground,foreground,include_title=False) if foreground else None
-    matches_target=(target_record is not None and
-        target_record["process"].get("verified") and
-        target_record["process"].get("executable","").casefold()==expected and
-        uia.get("available") and uia.get("pid_matches_win32") and
-        args.visual_match=="yes")
+    target_z=next((i for i,row in enumerate(overlapping) if row["hwnd"]==target),None)
+    occluders=overlapping[:target_z] if target_z is not None else overlapping
+    now=dt.datetime.now(dt.timezone.utc)
+    capture_age_seconds=abs((now-capture_time.astimezone(dt.timezone.utc)).total_seconds())
+    rect=target_record.get("rect") if target_record else None
+    target_area=max(0,(rect[2]-rect[0])*(rect[3]-rect[1])) if rect else 0
+    overlap_width=max(0,min(rect[2],capture_rect[2])-max(rect[0],capture_rect[0])) if rect else 0
+    overlap_height=max(0,min(rect[3],capture_rect[3])-max(rect[1],capture_rect[1])) if rect else 0
+    capture_coverage=(overlap_width*overlap_height/target_area) if target_area else 0.0
+    title_match=bool(target_record and uia.get("title_sha256")==target_record["title_sha256"])
+    mechanical_match,correlation_reasons=correlate_capture(target=target_record or {},uia=uia,
+        foreground_hwnd=foreground,overlapping_windows=occluders,target_z_order=target_z,
+        cua_window_id=args.cua_window_id,cua_z_index=args.cua_z_index,screenshot_id=args.cua_screenshot_id,
+        screenshot_source=EXPECTED_CAPTURE_SOURCE,screenshot_sha256=args.cua_screenshot_sha256,
+        capture_age_seconds=capture_age_seconds,capture_coverage=capture_coverage,
+        expected_executable=expected)
     git=subprocess.run(["git","-c",f"safe.directory={ROOT.as_posix()}","rev-parse","HEAD"],cwd=ROOT,text=True,capture_output=True,check=False)
     report={"run_id":"PA010-WINDOW-"+dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")+"-"+uuid.uuid4().hex[:10],
       "test_id":"PA02_WINDOWS","layer":"L2_INTEGRATION","simulated":False,
@@ -159,24 +179,31 @@ def main():
       "source_commit":git.stdout.strip() if git.returncode==0 else None,
       "script_sha256":hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
       "target_hwnd":target,"cua_capture":{"source":"@oai/sky get_window_state exact returned window",
-        "window_id":args.cua_window_id,"screenshot_id":args.cua_screenshot_id,"origin":origin,"size":size,
+      "window_id":args.cua_window_id,"screenshot_id":args.cua_screenshot_id,"capture_time_utc":capture_time.astimezone(dt.timezone.utc).isoformat(),
+        "screenshot_sha256":args.cua_screenshot_sha256.lower(),"origin":origin,"size":size,
         "z_index":args.cua_z_index,"visual_match":args.visual_match,"pixels_saved":False,
-        "capture_rect":list(capture_rect)},
+        "capture_rect":list(capture_rect),"capture_age_seconds":round(capture_age_seconds,3),
+        "target_coverage_ratio":round(capture_coverage,5),"target_z_order":target_z,
+        "occluders_above_target":occluders,"title_matches_uia":title_match,
+        "visual_pixels_cross_checked":False},
       "expected_exe":str(args.expected_exe.resolve()),"target_window":target_record,
       "matching_windows_for_expected_exe":matches,"foreground_window":foreground_record,
       "overlapping_visible_windows_top_to_bottom":overlapping,
       "foreign_window_overlaps_capture":any(not row["is_expected_pojia_exe"] for row in overlapping),
-      "uia":uia,"correlation_passed":bool(matches_target),
-      "status":"PASS" if matches_target else "UNVERIFIED",
-      "reason":None if matches_target else "HWND, UIA and/or visually observed capture content did not all identify the expected PoJiaAI window; no input was sent.",
-      "actions_sent":0,"ended_at_utc":dt.datetime.now(dt.timezone.utc).isoformat()}
+      "uia":uia,"correlation_passed":bool(mechanical_match),
+      "correlation_failure_reasons":correlation_reasons,
+      "status":"CORRELATED_UNVERIFIED_VISUAL" if mechanical_match else "UNVERIFIED",
+      "reason":"Window/process/UIA identity is correlated, but screenshot pixels are not imported for machine comparison; this diagnostic can never certify a desktop PASS." if mechanical_match else "HWND, UIA, foreground, z-order, capture timing/coverage or process identity did not correlate; no input was sent.",
+      "input_allowed":False,"actions_sent":0,"ended_at_utc":dt.datetime.now(dt.timezone.utc).isoformat()}
     args.output.parent.mkdir(parents=True,exist_ok=True)
     digest=write_unique_evidence(args.output,report)
     print(json.dumps({"run_id":report["run_id"],"status":report["status"],"window_count":len(matches),
       "target_found":target_record is not None,"uia_available":uia.get("available"),"foreground_hwnd":foreground,
       "foreign_window_overlaps_capture":report["foreign_window_overlaps_capture"],"visual_match":args.visual_match,
+      "capture_age_seconds":round(capture_age_seconds,3),"target_coverage_ratio":round(capture_coverage,5),
+      "input_allowed":False,
       "actions_sent":0,"evidence_sha256":digest,"output":str(args.output.resolve())},ensure_ascii=False))
-    raise SystemExit(0 if report["status"]=="PASS" else 2)
+    raise SystemExit(0 if report["status"]=="CORRELATED_UNVERIFIED_VISUAL" else 2)
 
 
 if __name__=="__main__":main()

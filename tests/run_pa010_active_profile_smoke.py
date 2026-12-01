@@ -26,6 +26,7 @@ from acceptance_registry import sha256_file,write_unique_evidence
 from bootstrap import FILES,MODEL_DIR,DEFAULT_MODEL,VISION_PROJECTOR,check_model_dir
 from inference_lock import InferenceLease
 from runtime import Runtime
+from pa010_evidence_policy import formal_probe_status
 
 
 def gpu_snapshot():
@@ -133,7 +134,7 @@ def main():
     report={"evidence_version":1,"run_id":run_id,"test_id":"PA10_PERFORMANCE","layer":"L2_INTEGRATION","simulated":False,
       "dataset_id":dataset["dataset_id"],"dataset_sha256":sha256_file(args.dataset),"repetitions":args.repetitions,
       "selected_case_ids":[case["id"] for case in cases],"max_tokens_override":args.max_tokens_override,
-      "diagnostic_only":bool(args.case_id or args.max_tokens_override is not None),
+      "diagnostic_only":True,"scope":"L2_PROBE_ONLY","formal_module_pass_eligible":False,
       "python":platform.python_version(),"os":platform.platform(),"source_commit":"","commit_sha":"",
       "artifact_path":str(Path(__file__).resolve()),"artifact_sha256":sha256_file(Path(__file__)),
       "gpu_before":gpu_snapshot(),"model_identity":{},"results":[],"status":"FAIL","failure_codes":[],
@@ -202,8 +203,15 @@ def main():
         all_cases=len(report["results"])==len(cases)*args.repetitions
         has_failures=any(r.get("status")=="FAIL" for r in report["results"])
         has_blockers=any(r.get("status")=="BLOCKED" for r in report["results"])
-        report["status"]="FAIL" if has_failures or not all_cases else ("BLOCKED" if has_blockers else "PASS")
-        report["exit_code"]=0 if report["status"]=="PASS" else (2 if report["status"]=="BLOCKED" else 1)
+        report["sample_status"]="FAIL" if has_failures or not all_cases else ("BLOCKED" if has_blockers else "PASS")
+        # This runner exercises one active runtime profile only; it never runs
+        # the 8-cell x 5-trial V1.1 matrix or the 30-case human-scored set.
+        # Therefore a clean diagnostic sample cannot be published as PA10 PASS.
+        report["status"]=formal_probe_status(report["sample_status"])
+        report["formal_module_pass_eligible"]=False
+        if report["status"]=="UNVERIFIED" and "PA-17-EVIDENCE_INVALID" not in report["failure_codes"]:
+            report["failure_codes"].append("PA-17-EVIDENCE_INVALID")
+        report["exit_code"]=0 if report["status"]=="PASS" else (2 if report["status"] in {"BLOCKED","UNVERIFIED"} else 1)
     except Exception as exc:
         report["failure_codes"].append("PA-07-MODEL_IDENTITY_MISMATCH" if "identity" in str(exc).lower() or "profile" in str(exc).lower() else "PA-10-TIMING_UNATTRIBUTED")
         report["stderr"]=f"{type(exc).__name__}: {exc}"
@@ -214,6 +222,7 @@ def main():
         report["total_cases"]=len(report["results"])
         report["assertions"]={"fixed_diverse_dataset_complete":report["total_cases"]==len(cases)*args.repetitions,
           "all_cases_completed_successfully":report["status"]=="PASS" and report["passed_cases"]==report["total_cases"],
+          "integration_suite_complete":False,
           "model_identity_and_profile_verified":bool(report["model_identity"].get("verified") and report["model_identity"].get("model_sha_matches") and report["model_identity"].get("mmproj_sha_matches")),
           "per_response_timing_valid":bool(report["results"]) and all(row.get("timing_valid") is True for row in report["results"] if row.get("status")!="BLOCKED")}
         digest=write_unique_evidence(args.output,report)

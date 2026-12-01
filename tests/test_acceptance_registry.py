@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 from acceptance_registry import (  # noqa: E402
-    AcceptanceRegistry, FAILURE_CODES, LAYERS, RELEASE_LAYER, REQUIRED_ASSERTIONS,
+    AcceptanceRegistry, FAILURE_CODES, LAYERS, RELEASE_LAYER, REQUIRED_ASSERTIONS, LAYER_REQUIRED_ASSERTIONS,
     SCHEMA_VERSION, STATUSES, TESTS, sha256_file, write_unique_evidence,
 )
 
@@ -19,7 +19,9 @@ class AcceptanceRegistryTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.registry = AcceptanceRegistry(self.root / "acceptance.sqlite3")
+        self.review_comments={}
+        self.registry = AcceptanceRegistry(self.root / "acceptance.sqlite3",_test_mode=True,
+            _review_comment_fetcher=lambda comment_id:self.review_comments[comment_id])
 
     def tearDown(self):
         self.registry.close()
@@ -28,8 +30,17 @@ class AcceptanceRegistryTests(unittest.TestCase):
     def _run(self):
         return self.registry.start_run("a" * 40, {"os": "test"}, "registry-tests/2")
 
+    def _record_lower_layers(self,run,test_id,commit_sha="a"*40,registry=None):
+        registry=registry or self.registry
+        for layer in ("L1_SOURCE","L2_INTEGRATION"):
+            fields,_,_=self._pass_case(run,test_id,layer,commit_sha=commit_sha)
+            registry.record_result(run_id=run,test_id=test_id,layer=layer,status="PASS",
+                commit_version=commit_sha,**fields)
+
     def _pass_case(self, run, test_id="PA17_EVIDENCE", layer="L1_SOURCE", *,
-                   assertions=None, human=True, simulated=False):
+                   assertions=None, human=True, simulated=False, commit_sha="a"*40,
+                   exe_variant: bytes=b"",registry=None):
+        registry=registry or self.registry
         artifact = self.root / f"artifact-{test_id}-{layer}.bin"
         artifact.write_bytes(b"verified-test-artifact")
         artifact_hash = sha256_file(artifact)
@@ -38,15 +49,17 @@ class AcceptanceRegistryTests(unittest.TestCase):
         reviewer = None
         human_verdict = None
         if layer in {"L3_EXE", "L4_DESKTOP"}:
-            exe = self.root / "PoJiaAI.exe"
-            pe=bytearray(128);pe[:2]=b"MZ";struct.pack_into("<I",pe,0x3c,64);pe[64:68]=b"PE\0\0";exe.write_bytes(pe)
+            exe = self.root / f"PoJiaAI-{uuid.uuid4().hex}.exe"
+            pe=bytearray(160);pe[:2]=b"MZ";struct.pack_into("<I",pe,0x3c,64);pe[64:68]=b"PE\0\0";pe[80:80+len(exe_variant)]=exe_variant;exe.write_bytes(pe)
             exe_hash = sha256_file(exe)
             if human:
-                reviewer = "independent-reviewer-test"
+                reviewer = "WRX007318"
                 human_verdict = "PASS"
             assertions = assertions or {name: True for name in REQUIRED_ASSERTIONS[test_id]}
         else:
-            assertions = assertions or {"test_assertion": True}
+            required_layer="source_suite_complete" if layer=="L1_SOURCE" else "integration_suite_complete"
+            assertions = assertions or {required_layer: True}
+        review_comment_id=9000+len(self.review_comments) if exe else None
         evidence = self.root / f"{run}-{test_id}-{layer}-{uuid.uuid4().hex}.json"
         manifest = {
             "evidence_version": 1,
@@ -55,21 +68,42 @@ class AcceptanceRegistryTests(unittest.TestCase):
             "layer": layer,
             "status": "PASS",
             "simulated": simulated,
-            "commit_sha": "a" * 40,
+            "commit_sha": commit_sha,
             "exit_code": 0,
             "artifact_path": str(artifact.resolve()),
             "artifact_sha256": artifact_hash,
             "assertions": assertions,
+            "review_comment_id":review_comment_id,
         }
         kwargs = {}
         if exe:
+            lower_hashes={}
+            for lower_layer in ("L1_SOURCE","L2_INTEGRATION"):
+                row=registry._conn.execute("""SELECT tr.evidence_sha256 FROM test_results tr JOIN runs r ON r.run_id=tr.run_id
+                    WHERE tr.test_id=? AND tr.layer=? AND r.commit_sha=? ORDER BY tr.result_id DESC LIMIT 1""",
+                    (test_id,lower_layer,commit_sha)).fetchone()
+                lower_hashes[lower_layer]=row["evidence_sha256"] if row else None
             manifest["exe_path"] = str(exe.resolve())
             manifest["exe_sha256"] = exe_hash
             manifest["human_verdict"] = human_verdict
             manifest["reviewer_id"] = reviewer
+            manifest["execution_observed"] = True
+            manifest["lower_layer_evidence_sha256"]=lower_hashes
+            if layer=="L4_DESKTOP":manifest["desktop_interaction_observed"]=True
             kwargs.update(exe_path=str(exe), exe_sha256=exe_hash,
-                          human_verdict=human_verdict, reviewer_id=reviewer)
+                          human_verdict=human_verdict, reviewer_id=reviewer,
+                          review_comment_id=review_comment_id)
         digest = write_unique_evidence(evidence, manifest)
+        if exe:
+            attestation={"verdict":"PASS","run_id":run,"test_id":test_id,"layer":layer,
+              "commit_sha":commit_sha,"exe_sha256":exe_hash,"evidence_sha256":digest,
+              "release_artifact_verified":True,"execution_observed":True,"evidence_reviewed":True,
+              "lower_layer_evidence_sha256":lower_hashes}
+            if layer=="L4_DESKTOP":attestation["desktop_interaction_observed"]=True
+            self.review_comments[review_comment_id]={"id":review_comment_id,
+              "issue_url":"https://api.github.com/repos/WRX007318/po-jia-AI/issues/5",
+              "user":{"login":reviewer or ""},
+              "body":"PA010-REVIEW-ATTESTATION-V1\n"+json.dumps(attestation)}
         kwargs.update(evidence_path=str(evidence), evidence_sha256=digest,
                       assertions=assertions, artifact_sha256=artifact_hash,
                       exit_code=0, simulated=simulated)
@@ -182,13 +216,14 @@ class AcceptanceRegistryTests(unittest.TestCase):
 
     def test_l3_l4_require_actual_exe_reviewer_and_all_applicable_assertions(self):
         run = self._run()
+        self._record_lower_layers(run,"PA02_WINDOWS")
         for layer in ("L3_EXE", "L4_DESKTOP"):
             fields, _, _ = self._pass_case(run, "PA02_WINDOWS", layer)
             self.registry.record_result(run_id=run, test_id="PA02_WINDOWS", layer=layer,
                 status="PASS", commit_version="a" * 40, **fields)
         incomplete = {"success_57_of_60": True}
         fields, _, _ = self._pass_case(run, "PA02_WINDOWS", "L4_DESKTOP", assertions=incomplete)
-        with self.assertRaisesRegex(ValueError, "missing applicable V1.1 assertions"):
+        with self.assertRaisesRegex(ValueError, "missing applicable L4_DESKTOP assertions"):
             self.registry.record_result(run_id=run, test_id="PA02_WINDOWS", layer="L4_DESKTOP",
                 status="PASS", commit_version="a" * 40, **fields)
         fields, _, _ = self._pass_case(run, "PA02_WINDOWS", "L4_DESKTOP", human=False)
@@ -205,6 +240,106 @@ class AcceptanceRegistryTests(unittest.TestCase):
             self.registry.record_result(run_id=run,test_id="PA02_WINDOWS",layer="L4_DESKTOP",
                 status="PASS",commit_version="a"*40,**fields)
 
+    def test_l3_l4_reject_self_asserted_reviewer_without_remote_attestation(self):
+        # Even with a PE-shaped file, all-true assertions, and reviewer strings,
+        # the production registry requires a verifiable remote review reference.
+        production=AcceptanceRegistry(self.root/"production.sqlite3")
+        try:
+            run=production.start_run("a"*40,{},"production-test")
+            self._record_lower_layers(run,"PA02_WINDOWS",registry=production)
+            fields,_,manifest=self._pass_case(run,"PA02_WINDOWS","L4_DESKTOP",registry=production)
+            manifest["review_comment_id"]=None
+            evidence=self.root/"without-review-reference.json"
+            evidence_digest=write_unique_evidence(evidence,manifest)
+            fields["review_comment_id"]=None
+            fields["evidence_path"]=str(evidence.resolve())
+            fields["evidence_sha256"]=evidence_digest
+            with self.assertRaisesRegex(ValueError,"review comment ID"):
+                production.record_result(run_id=run,test_id="PA02_WINDOWS",layer="L4_DESKTOP",
+                    status="PASS",commit_version="a"*40,**fields)
+        finally:production.close()
+
+    def test_review_comment_must_bind_exact_evidence_digest_and_identity(self):
+        run=self._run()
+        self._record_lower_layers(run,"PA02_WINDOWS")
+        fields,_,_=self._pass_case(run,"PA02_WINDOWS","L4_DESKTOP")
+        original=self.review_comments[fields["review_comment_id"]]
+        attestation=json.loads(original["body"].split("\n",1)[1])
+        attestation["evidence_sha256"]="0"*64
+        original["body"]="PA010-REVIEW-ATTESTATION-V1\n"+json.dumps(attestation)
+        with self.assertRaisesRegex(ValueError,"does not bind this exact run"):
+            self.registry.record_result(run_id=run,test_id="PA02_WINDOWS",layer="L4_DESKTOP",
+                status="PASS",commit_version="a"*40,**fields)
+
+    def test_review_attestation_must_confirm_release_artifact_and_execution(self):
+        run=self._run()
+        self._record_lower_layers(run,"PA02_WINDOWS")
+        fields,_,_=self._pass_case(run,"PA02_WINDOWS","L3_EXE")
+        comment=self.review_comments[fields["review_comment_id"]]
+        attestation=json.loads(comment["body"].split("\n",1)[1])
+        attestation["release_artifact_verified"]=False
+        comment["body"]="PA010-REVIEW-ATTESTATION-V1\n"+json.dumps(attestation)
+        with self.assertRaisesRegex(ValueError,"does not bind this exact run"):
+            self.registry.record_result(run_id=run,test_id="PA02_WINDOWS",layer="L3_EXE",
+                status="PASS",commit_version="a"*40,**fields)
+
+    def test_production_registry_disallows_test_attestation_provider_injection(self):
+        with self.assertRaisesRegex(ValueError,"only in explicit test mode"):
+            AcceptanceRegistry(self.root/"no-injection.sqlite3",_review_comment_fetcher=lambda _: {})
+
+    def test_partial_l2_component_assertions_cannot_be_registered_as_module_pass(self):
+        run=self._run()
+        fields,_,_=self._pass_case(run,"PA06_SCHEMA","L2_INTEGRATION",
+                                  assertions={"empty_target_rejected":True})
+        with self.assertRaisesRegex(ValueError,"missing applicable L2_INTEGRATION assertions"):
+            self.registry.record_result(run_id=run,test_id="PA06_SCHEMA",layer="L2_INTEGRATION",
+                status="PASS",commit_version="a"*40,**fields)
+
+    def test_test_mode_can_exercise_fake_attestation_but_never_release(self):
+        run=self._run()
+        for layer in ("L1_SOURCE","L2_INTEGRATION","L4_DESKTOP"):
+            fields,_,_=self._pass_case(run,"PA17_EVIDENCE",layer)
+            self.registry.record_result(run_id=run,test_id="PA17_EVIDENCE",layer=layer,
+                status="PASS",commit_version="a"*40,**fields)
+        exe_hash=fields["exe_sha256"]
+        gate=self.registry.evaluate_release_gate("a"*40,exe_hash)
+        self.assertFalse(gate["release_ready"])
+        self.assertEqual(gate["formal_tests_passed"],0)
+        self.assertTrue(any("test-mode" in row["reason"] for row in gate["missing_or_invalid"]))
+
+    def test_release_gate_never_mixes_results_from_different_candidate_commits(self):
+        commits=("a"*40,"b"*40);candidate_exe=None
+        for index,test_id in enumerate(RELEASE_LAYER):
+            commit_sha=commits[index%2]
+            final_layer=RELEASE_LAYER[test_id]
+            for layer in ("L1_SOURCE","L2_INTEGRATION",final_layer):
+                run=self.registry.start_run(commit_sha,{},"mixed-version-regression")
+                fields,_,_ = self._pass_case(run,test_id,layer,commit_sha=commit_sha)
+                self.registry.record_result(run_id=run,test_id=test_id,layer=layer,
+                    status="PASS",commit_version=commit_sha,**fields)
+                if layer in {"L3_EXE","L4_DESKTOP"}:candidate_exe=fields["exe_sha256"]
+        gate=self.registry.evaluate_release_gate(commits[0],candidate_exe)
+        self.assertFalse(gate["release_ready"])
+        self.assertEqual(gate["formal_tests_passed"],0)
+        self.assertTrue(any(row.get("test_id")==list(RELEASE_LAYER)[1] and row.get("layer")=="L1_SOURCE"
+                            and "exact candidate commit" in row["reason"] for row in gate["missing_or_invalid"]))
+
+    def test_release_gate_rejects_mixed_executable_hashes_for_one_candidate(self):
+        commit="c"*40;candidate_exe=None
+        for test_id,final_layer in RELEASE_LAYER.items():
+            for layer in ("L1_SOURCE","L2_INTEGRATION",final_layer):
+                run=self.registry.start_run(commit,{},"mixed-exe-regression")
+                variant=b"different-build" if test_id=="PA02_WINDOWS" and layer==final_layer else b""
+                fields,_,_=self._pass_case(run,test_id,layer,commit_sha=commit,exe_variant=variant)
+                self.registry.record_result(run_id=run,test_id=test_id,layer=layer,
+                    status="PASS",commit_version=commit,**fields)
+                if test_id=="PA01_AGENT" and layer==final_layer:
+                    candidate_exe=fields["exe_sha256"]
+        gate=self.registry.evaluate_release_gate(commit,candidate_exe)
+        self.assertFalse(gate["release_ready"])
+        self.assertTrue(any(row.get("test_id")=="PA02_WINDOWS" and row.get("layer")=="L4_DESKTOP"
+                            and "EXE hash differs" in row["reason"] for row in gate["missing_or_invalid"]))
+
     def test_duplicate_report_path_and_overwrite_are_rejected(self):
         run = self._run()
         fields, evidence, manifest = self._pass_case(run)
@@ -220,11 +355,12 @@ class AcceptanceRegistryTests(unittest.TestCase):
 
     def test_evidence_hash_is_rechecked_when_evaluating_release_gate(self):
         run = self._run()
+        self._record_lower_layers(run,"PA17_EVIDENCE")
         fields, evidence, _ = self._pass_case(run, "PA17_EVIDENCE", "L4_DESKTOP")
         self.registry.record_result(run_id=run, test_id="PA17_EVIDENCE", layer="L4_DESKTOP",
             status="PASS", commit_version="a" * 40, **fields)
         evidence.write_text("tampered", encoding="utf-8")
-        gate = self.registry.evaluate_release_gate()
+        gate = self.registry.evaluate_release_gate("a"*40,fields["exe_sha256"])
         self.assertFalse(gate["release_ready"])
         self.assertTrue(any(row["test_id"] == "PA17_EVIDENCE" and "evidence invalid" in row["reason"] for row in gate["missing_or_invalid"]))
 
@@ -233,9 +369,9 @@ class AcceptanceRegistryTests(unittest.TestCase):
         self.assertFalse(gate["release_ready"])
         self.assertEqual(gate["formal_tests_required"], 17)
         self.assertEqual(gate["formal_tests_passed"], 0)
-        self.assertEqual(len(gate["missing_or_invalid"]), 17)
+        self.assertTrue(any(row["test_id"]=="RELEASE" for row in gate["missing_or_invalid"]))
         self.registry.add_release_blocker("P0-TEST", "test blocker")
-        gate = self.registry.evaluate_release_gate()
+        gate = self.registry.evaluate_release_gate("a"*40,"b"*64)
         self.assertEqual(gate["open_p0_blockers"], [{"blocker_id": "P0-TEST", "description": "test blocker"}])
         with self.assertRaisesRegex(Exception, "append-only"):
             self.registry._conn.execute("DELETE FROM release_blockers")
@@ -301,7 +437,7 @@ class AcceptanceRegistryTests(unittest.TestCase):
         self.registry = AcceptanceRegistry(old_db)
         self.assertEqual(self.registry._conn.execute("PRAGMA user_version").fetchone()[0],SCHEMA_VERSION)
         self.assertEqual(self.registry._conn.execute("SELECT COUNT(*) FROM test_results WHERE run_id='legacy-run'").fetchone()[0],1)
-        gate = self.registry.evaluate_release_gate()
+        gate = self.registry.evaluate_release_gate("a"*40,"b"*64)
         self.assertFalse(gate["release_ready"])
         self.assertTrue(any(row["test_id"]=="PA17_EVIDENCE" for row in gate["missing_or_invalid"]))
 

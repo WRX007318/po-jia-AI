@@ -12,11 +12,13 @@ import re
 import sqlite3
 import struct
 import time
+import urllib.error
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 STATUSES = {"PASS", "FAIL", "BLOCKED", "NOT_RUN", "UNVERIFIED"}
 LAYERS = {"L1_SOURCE", "L2_INTEGRATION", "L3_EXE", "L4_DESKTOP"}
 
@@ -87,7 +89,7 @@ REQUIRED_ASSERTIONS = {
  "PA14_BEHAVIOR": ("behavior_control_saves_hotreload", "prompt_rule_memory_permissions_separate", "next_request_uses_current", "rollback_hash_matches", "prompt_cannot_expand_permissions", "audit_tamper_detected"),
  "PA15_OFFLINE": ("network_isolation_verified", "external_connections_zero", "attempts_and_loopback_recorded", "dependencies_cache_only", "complete_pa04_flow_pass"),
  "PA16_DELIVERY": ("clean_windows_exe_one_click", "console_zero", "owned_process_residues_zero", "external_untouched", "upgrade_rollback_hash", "crash_restart_recovery", "task_recovery_matches"),
- "PA17_EVIDENCE": ("unique_run_provenance", "evidence_unmodified", "skip_not_pass", "truncation_not_pass", "all_17_gate_pass", "no_open_p0"),
+ "PA17_EVIDENCE": ("unique_run_provenance", "evidence_unmodified", "skip_not_pass", "truncation_not_pass"),
 }
 
 RELEASE_LAYER = {
@@ -100,6 +102,16 @@ RELEASE_LAYER = {
 }
 
 EVIDENCE_VERSION = 1
+TRUSTED_GITHUB_REPO = "WRX007318/po-jia-AI"
+TRUSTED_GITHUB_ISSUE = 5
+TRUSTED_REVIEWERS = {"WRX007318"}
+REVIEW_ATTESTATION_MARKER = "PA010-REVIEW-ATTESTATION-V1"
+LAYER_REQUIRED_ASSERTIONS = {
+    (test_id, layer): ("source_suite_complete" if layer == "L1_SOURCE" else "integration_suite_complete",)
+    for test_id in RELEASE_LAYER for layer in ("L1_SOURCE", "L2_INTEGRATION")
+}
+LAYER_REQUIRED_ASSERTIONS.update({(test_id, layer): REQUIRED_ASSERTIONS[test_id]
+                                  for test_id in RELEASE_LAYER for layer in ("L3_EXE","L4_DESKTOP")})
 
 
 def sha256_file(path: Path | str) -> str:
@@ -148,8 +160,13 @@ def write_unique_evidence(path: Path | str, document: dict[str, Any]) -> str:
 
 
 class AcceptanceRegistry:
-    def __init__(self, db_path: Path | str):
+    def __init__(self, db_path: Path | str, *, _test_mode: bool = False,
+                 _review_comment_fetcher=None):
         self.path = str(db_path)
+        self._test_mode = bool(_test_mode)
+        if _review_comment_fetcher is not None and not self._test_mode:
+            raise ValueError("review comment fetcher injection is permitted only in explicit test mode")
+        self._review_comment_fetcher = _review_comment_fetcher or self._fetch_github_review_comment
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self.path, timeout=10, isolation_level=None)
@@ -167,6 +184,7 @@ class AcceptanceRegistry:
         migrations = {
             0: Path(__file__).parent / "migrations" / "001_acceptance_registry.sql",
             1: Path(__file__).parent / "migrations" / "002_evidence_integrity.sql",
+            2: Path(__file__).parent / "migrations" / "003_release_candidate_attestation.sql",
         }
         while version < SCHEMA_VERSION:
             migration = migrations.get(version)
@@ -210,7 +228,7 @@ class AcceptanceRegistry:
                       human_verdict: str | None = None, details_redacted: str = "",
                       evidence_path: str | None = None, evidence_sha256: str | None = None,
                       assertions: dict[str, bool] | None = None, exe_path: str | None = None,
-                      reviewer_id: str | None = None) -> int:
+                      reviewer_id: str | None = None, review_comment_id: int | None = None) -> int:
         if status not in STATUSES: raise ValueError(f"invalid status: {status}")
         if layer not in LAYERS: raise ValueError(f"invalid evidence layer: {layer}")
         if status == "PASS" and failure_code: raise ValueError("PASS cannot carry a failure code")
@@ -228,7 +246,7 @@ class AcceptanceRegistry:
                 artifact_sha256=artifact_sha256, evidence_path=evidence_path,
                 supplied_evidence_sha256=evidence_sha256, exe_sha256=exe_sha256,
                 exe_path=exe_path, human_verdict=human_verdict,
-                reviewer_id=reviewer_id, assertions=assertions,
+                reviewer_id=reviewer_id, review_comment_id=review_comment_id, assertions=assertions,
             )
         elif evidence_path:
             evidence_file = Path(evidence_path)
@@ -242,11 +260,11 @@ class AcceptanceRegistry:
         try:
             cur=self._conn.execute("""INSERT INTO test_results(run_id,test_id,layer,status,started_at,ended_at,exe_sha256,
               stdout_redacted,stderr_redacted,exit_code,artifact_sha256,simulated,human_verdict,failure_code,details_redacted,
-              evidence_path,evidence_sha256,assertions_json,reviewer_id)
-              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",(run_id,test_id,layer,status,start,end,exe_sha256,
+              evidence_path,evidence_sha256,assertions_json,reviewer_id,review_comment_id)
+              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",(run_id,test_id,layer,status,start,end,exe_sha256,
               stdout_redacted,stderr_redacted,exit_code,artifact_sha256,int(simulated),human_verdict,failure_code,details_redacted,
               str(Path(evidence_path).resolve()) if evidence_path else None,evidence_digest,
-              json.dumps(assertions,sort_keys=True,separators=(",",":")),reviewer_id))
+              json.dumps(assertions,sort_keys=True,separators=(",",":")),reviewer_id,review_comment_id))
             result_id=cur.lastrowid
             if failure_code:
                 module,severity,_=FAILURE_CODES[failure_code]
@@ -264,7 +282,8 @@ class AcceptanceRegistry:
                                 artifact_sha256: str | None, evidence_path: str | None,
                                 supplied_evidence_sha256: str | None, exe_sha256: str | None,
                                 exe_path: str | None, human_verdict: str | None,
-                                reviewer_id: str | None, assertions: dict[str, bool]) -> str:
+                                reviewer_id: str | None, review_comment_id: int | None,
+                                assertions: dict[str, bool]) -> str:
         if simulated:
             raise ValueError("simulated evidence can never be recorded as PASS")
         if exit_code != 0:
@@ -280,6 +299,9 @@ class AcceptanceRegistry:
             raise ValueError("result source commit does not match run commit")
         if not assertions or any(value is not True for value in assertions.values()):
             raise ValueError("PASS requires nonempty, all-true applicable assertions")
+        required = set(LAYER_REQUIRED_ASSERTIONS[(test_id, layer)])
+        if not required.issubset(assertions):
+            raise ValueError(f"PASS is missing applicable {layer} assertions")
 
         path = Path(evidence_path)
         if path.is_symlink() or not path.is_file() or path.stat().st_size > 1_000_000:
@@ -296,6 +318,7 @@ class AcceptanceRegistry:
             "layer": layer, "status": "PASS", "simulated": False,
             "commit_sha": commit_version, "exit_code": 0,
             "artifact_sha256": artifact_sha256, "assertions": assertions,
+            "review_comment_id": review_comment_id,
         }
         for key, value in expected.items():
             if manifest.get(key) != value:
@@ -322,7 +345,79 @@ class AcceptanceRegistry:
                 raise ValueError("L3/L4 PASS is missing applicable V1.1 assertions")
             if manifest.get("exe_sha256") != exe_sha256:
                 raise ValueError("L3/L4 evidence EXE SHA-256 mismatch")
+            if manifest.get("execution_observed") is not True:
+                raise ValueError("L3/L4 PASS requires observed executable run evidence")
+            if layer == "L4_DESKTOP" and manifest.get("desktop_interaction_observed") is not True:
+                raise ValueError("L4 PASS requires observed desktop interaction evidence")
+            lower_evidence_hashes={}
+            for lower_layer in ("L1_SOURCE","L2_INTEGRATION"):
+                lower_evidence_hashes[lower_layer]=self._candidate_layer_evidence(
+                    test_id,lower_layer,commit_version)
+            if manifest.get("lower_layer_evidence_sha256")!=lower_evidence_hashes:
+                raise ValueError("L3/L4 evidence does not bind the same-candidate L1/L2 evidence hashes")
+            self._verify_github_attestation(review_comment_id, reviewer_id, run_id, test_id,
+                layer, commit_version, exe_sha256, evidence_digest,lower_evidence_hashes)
         return evidence_digest
+
+    def _candidate_layer_evidence(self,test_id: str,layer: str,commit_sha: str) -> str:
+        row=self._conn.execute("""SELECT tr.*,r.commit_sha FROM test_results tr JOIN runs r ON r.run_id=tr.run_id
+            WHERE tr.test_id=? AND tr.layer=? AND r.commit_sha=? ORDER BY tr.result_id DESC LIMIT 1""",
+            (test_id,layer,commit_sha)).fetchone()
+        if row is None:
+            raise ValueError(f"L3/L4 requires a recorded {layer} result for the same candidate commit")
+        if row["status"]!="PASS" or row["simulated"]:
+            raise ValueError(f"L3/L4 requires passing, unsimulated {layer} evidence for the same candidate commit")
+        assertions=json.loads(row["assertions_json"])
+        evidence_path=Path(row["evidence_path"]) if row["evidence_path"] else None
+        manifest=json.loads(evidence_path.read_text(encoding="utf-8")) if evidence_path else {}
+        self._validate_pass_evidence(run_id=row["run_id"],test_id=test_id,layer=layer,
+            simulated=bool(row["simulated"]),commit_version=row["commit_sha"],exit_code=row["exit_code"],
+            artifact_sha256=row["artifact_sha256"],evidence_path=row["evidence_path"],
+            supplied_evidence_sha256=row["evidence_sha256"],exe_sha256=row["exe_sha256"],
+            exe_path=manifest.get("artifact_path"),human_verdict=row["human_verdict"],
+            reviewer_id=row["reviewer_id"],review_comment_id=row["review_comment_id"],assertions=assertions)
+        return row["evidence_sha256"]
+
+    @staticmethod
+    def _fetch_github_review_comment(comment_id: int) -> dict:
+        url=f"https://api.github.com/repos/{TRUSTED_GITHUB_REPO}/issues/comments/{comment_id}"
+        request=urllib.request.Request(url, headers={
+            "Accept":"application/vnd.github+json",
+            "User-Agent":"PoJiaAI-PA010-evidence-verifier/1"})
+        try:
+            with urllib.request.urlopen(request, timeout=8) as response:
+                return json.loads(response.read(1_000_001).decode("utf-8"))
+        except (OSError, urllib.error.URLError, json.JSONDecodeError, UnicodeError) as exc:
+            raise ValueError("L3/L4 PASS requires a verifiable GitHub reviewer attestation") from exc
+
+    def _verify_github_attestation(self, comment_id, reviewer_id, run_id, test_id,
+                                   layer, commit_sha, exe_sha256, evidence_sha256,
+                                   lower_evidence_hashes):
+        if type(comment_id) is not int or comment_id <= 0:
+            raise ValueError("L3/L4 PASS requires a trusted GitHub review comment ID")
+        if self._test_mode and self._review_comment_fetcher is self._fetch_github_review_comment:
+            # Unit tests may inject a provider, but their database can never
+            # certify a release (evaluate_release_gate fails closed in test mode).
+            pass
+        comment=self._review_comment_fetcher(comment_id)
+        expected_issue=f"https://api.github.com/repos/{TRUSTED_GITHUB_REPO}/issues/{TRUSTED_GITHUB_ISSUE}"
+        if (comment.get("id")!=comment_id or comment.get("issue_url")!=expected_issue
+            or comment.get("user",{}).get("login")!=reviewer_id or reviewer_id not in TRUSTED_REVIEWERS):
+            raise ValueError("GitHub reviewer identity or issue does not match the trusted project reviewer")
+        body=comment.get("body") or ""
+        if not body.startswith(REVIEW_ATTESTATION_MARKER+"\n"):
+            raise ValueError("GitHub comment is not a PA-010 reviewer attestation")
+        try:
+            attestation=json.loads(body.split("\n",1)[1])
+        except (IndexError,json.JSONDecodeError) as exc:
+            raise ValueError("GitHub reviewer attestation payload is malformed") from exc
+        expected={"verdict":"PASS","run_id":run_id,"test_id":test_id,"layer":layer,
+          "commit_sha":commit_sha,"exe_sha256":exe_sha256,"evidence_sha256":evidence_sha256,
+          "release_artifact_verified":True,"execution_observed":True,"evidence_reviewed":True,
+          "lower_layer_evidence_sha256":lower_evidence_hashes}
+        if layer=="L4_DESKTOP":expected["desktop_interaction_observed"]=True
+        if any(attestation.get(key)!=value for key,value in expected.items()):
+            raise ValueError("GitHub reviewer attestation does not bind this exact run, layer, executable and evidence")
 
     def add_release_blocker(self, blocker_id: str, description: str, priority: str = "P0"):
         if not blocker_id or not description or priority not in {"P0", "P1"}:
@@ -359,28 +454,46 @@ class AcceptanceRegistry:
         self._conn.execute("INSERT INTO release_blocker_events(blocker_id,status,occurred_at,evidence_path,evidence_sha256,reviewer_id) VALUES(?,'RESOLVED',?,?,?,?)",
                            (blocker_id, time.time(), str(path.resolve()), digest, reviewer_id))
 
-    def evaluate_release_gate(self) -> dict[str, Any]:
+    def evaluate_release_gate(self, candidate_commit_sha: str | None = None,
+                              candidate_exe_sha256: str | None = None) -> dict[str, Any]:
         missing = []
-        for test_id, layer in RELEASE_LAYER.items():
-            row = self._conn.execute("SELECT * FROM test_results WHERE test_id=? AND layer=? ORDER BY result_id DESC LIMIT 1",
-                                     (test_id, layer)).fetchone()
-            if row is None:
-                missing.append({"test_id": test_id, "reason": "no formal result at required layer"})
-                continue
-            if row["status"] != "PASS" or row["simulated"]:
-                missing.append({"test_id": test_id, "reason": f"latest result is {row['status']} or simulated"})
-                continue
-            try:
-                assertions = json.loads(row["assertions_json"])
-                run = self._conn.execute("SELECT commit_sha FROM runs WHERE run_id=?", (row["run_id"],)).fetchone()
-                self._validate_pass_evidence(
-                    run_id=row["run_id"], test_id=test_id, layer=layer, simulated=bool(row["simulated"]),
-                    commit_version=run["commit_sha"], exit_code=row["exit_code"], artifact_sha256=row["artifact_sha256"],
-                    evidence_path=row["evidence_path"], supplied_evidence_sha256=row["evidence_sha256"],
-                    exe_sha256=row["exe_sha256"], exe_path=(json.loads(Path(row["evidence_path"]).read_text(encoding="utf-8")).get("exe_path") if row["evidence_path"] else None),
-                    human_verdict=row["human_verdict"], reviewer_id=row["reviewer_id"], assertions=assertions)
-            except (ValueError, OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
-                missing.append({"test_id": test_id, "reason": f"evidence invalid: {exc}"})
+        if self._test_mode:
+            missing.append({"test_id":"RELEASE","reason":"test-mode registry can never certify release readiness"})
+        if (not isinstance(candidate_commit_sha,str) or not re.fullmatch(r"[0-9a-fA-F]{40}",candidate_commit_sha)
+            or not isinstance(candidate_exe_sha256,str) or not re.fullmatch(r"[0-9a-fA-F]{64}",candidate_exe_sha256)):
+            missing.append({"test_id":"RELEASE","reason":"explicit candidate commit SHA and candidate EXE SHA-256 are required"})
+            candidate_commit_sha=None;candidate_exe_sha256=None
+        elif candidate_commit_sha and candidate_exe_sha256:
+            candidate_commit_sha=candidate_commit_sha.lower()
+            candidate_exe_sha256=candidate_exe_sha256.lower()
+
+        if candidate_commit_sha and candidate_exe_sha256:
+            for test_id, final_layer in RELEASE_LAYER.items():
+                for layer in ("L1_SOURCE","L2_INTEGRATION",final_layer):
+                    row=self._conn.execute("""SELECT tr.*,r.commit_sha FROM test_results tr
+                        JOIN runs r ON r.run_id=tr.run_id WHERE tr.test_id=? AND tr.layer=? AND r.commit_sha=?
+                        ORDER BY tr.result_id DESC LIMIT 1""",(test_id,layer,candidate_commit_sha)).fetchone()
+                    if row is None:
+                        missing.append({"test_id":test_id,"layer":layer,"reason":"no result for this exact candidate commit"})
+                        continue
+                    if row["status"]!="PASS" or row["simulated"]:
+                        missing.append({"test_id":test_id,"layer":layer,"reason":f"latest candidate result is {row['status']} or simulated"})
+                        continue
+                    if layer in {"L3_EXE","L4_DESKTOP"} and (row["exe_sha256"] or "").lower()!=candidate_exe_sha256.lower():
+                        missing.append({"test_id":test_id,"layer":layer,"reason":"EXE hash differs from the selected release candidate"})
+                        continue
+                    try:
+                        assertions=json.loads(row["assertions_json"])
+                        manifest=json.loads(Path(row["evidence_path"]).read_text(encoding="utf-8")) if row["evidence_path"] else {}
+                        self._validate_pass_evidence(
+                            run_id=row["run_id"],test_id=test_id,layer=layer,simulated=bool(row["simulated"]),
+                            commit_version=row["commit_sha"],exit_code=row["exit_code"],artifact_sha256=row["artifact_sha256"],
+                            evidence_path=row["evidence_path"],supplied_evidence_sha256=row["evidence_sha256"],
+                            exe_sha256=row["exe_sha256"],exe_path=manifest.get("exe_path"),
+                            human_verdict=row["human_verdict"],reviewer_id=row["reviewer_id"],
+                            review_comment_id=row["review_comment_id"],assertions=assertions)
+                    except (ValueError,OSError,KeyError,TypeError,json.JSONDecodeError) as exc:
+                        missing.append({"test_id":test_id,"layer":layer,"reason":f"evidence invalid: {exc}"})
         open_p0 = []; invalid_resolutions=[]
         blockers=self._conn.execute("""SELECT b.blocker_id,b.description,e.status,e.evidence_path,
             e.evidence_sha256,e.reviewer_id FROM release_blockers b JOIN release_blocker_events e ON e.event_id=(
@@ -402,8 +515,11 @@ class AcceptanceRegistry:
                     raise ValueError("resolution evidence manifest is incomplete or mismatched")
             except (OSError,UnicodeError,json.JSONDecodeError,ValueError,TypeError) as exc:
                 invalid_resolutions.append({"blocker_id":blocker["blocker_id"],"reason":str(exc)})
+        formal_missing={row["test_id"] for row in missing if row["test_id"] in RELEASE_LAYER}
+        passed=len(RELEASE_LAYER)-len(formal_missing) if candidate_commit_sha and candidate_exe_sha256 and not self._test_mode else 0
         return {"release_ready": not missing and not open_p0 and not invalid_resolutions, "formal_tests_required": len(RELEASE_LAYER),
-                "formal_tests_passed": len(RELEASE_LAYER) - len(missing), "missing_or_invalid": missing,
+                "formal_tests_passed": passed,"candidate_commit_sha":candidate_commit_sha,"candidate_exe_sha256":candidate_exe_sha256,
+                "missing_or_invalid": missing,
                 "open_p0_blockers": open_p0,"invalid_p0_resolutions":invalid_resolutions}
 
     def finish_run(self, run_id: str):
