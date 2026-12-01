@@ -18,7 +18,7 @@ def _args_schema(action):
         "compare_text":{"path":_string(),"proposed_text":_string()},
         "write_text":{"path":_string(),"content":_string()},
         "apply_patch":{"path":_string(),"expected_sha256":_string(),"changes":{"type":"array","items":{"type":"object","properties":{"find":_string(),"replace":_string()},"required":["find","replace"],"additionalProperties":False}}},
-        "run_task":{"runner":{"type":"string","enum":sorted(ComputerAgent.RUNNERS)},"target":_string(),"timeout_seconds":{"type":"integer","minimum":1,"maximum":300}},
+        "run_task":{"runner":{"type":"string","enum":sorted(ComputerAgent.RUNNERS)},"target":{"type":"string","minLength":1,"maxLength":200},"timeout_seconds":{"type":"integer","minimum":1,"maximum":300}},
         "list_windows":{},
         "inspect_window":{"window_id":_integer()},
         "read_control_text":{"window_id":_integer(),"selector":_string(),"control_type":_nullable_string()},

@@ -221,6 +221,26 @@ class ComputerAgentTests(unittest.TestCase):
             with self.assertRaisesRegex(ToolRejected,"执行白名单"):
                 agent.plan("run_task",{"runner":"raw_shell","target":"whoami","timeout_seconds":10})
 
+    def test_unittest_runner_accepts_only_an_exact_workspace_test_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            test_file=root/"test_calculator.py"
+            test_file.write_text("""import unittest
+class T(unittest.TestCase):
+    def test_ok(self): self.assertEqual(2+2,4)
+if __name__ == '__main__': unittest.main()
+""",encoding="utf-8")
+            agent=ComputerAgent(root,allowed_actions={"run_task"});agent.begin_task()
+            with self.assertRaisesRegex(ToolRejected,"不能为空"):
+                agent.plan("run_task",{"runner":"python_unittest","target":"","timeout_seconds":10})
+            plan=agent.plan("run_task",{"runner":"python_unittest","target":"test_calculator.py","timeout_seconds":10})
+            ticket=agent.approve(plan.id,True);result=agent.execute(ticket,approval_ticket=ticket)
+            self.assertEqual(result["exit_code"],0,result["output"])
+            self.assertIn("Ran 1 test",result["output"])
+            unrelated=root/"helper.py";unrelated.write_text("print('bad')\n",encoding="utf-8")
+            with self.assertRaisesRegex(ToolRejected,"测试文件"):
+                agent.plan("run_task",{"runner":"python_unittest","target":"helper.py","timeout_seconds":10})
+
     def test_approved_runner_ticket_expires_when_source_tree_changes(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);script=root/"test_demo.py";script.write_text("print('old')\n",encoding="utf-8")

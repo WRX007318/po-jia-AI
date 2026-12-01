@@ -475,15 +475,20 @@ class ComputerAgent:
         seconds=args.get("timeout_seconds")
         if not isinstance(seconds,int) or isinstance(seconds,bool) or not 1<=seconds<=300:raise ToolRejected("任务超时须为1–300秒")
         target=args.get("target")
-        if not isinstance(target,str) or len(target)>200:raise ToolRejected("运行目标无效")
+        if not isinstance(target,str) or not target.strip() or len(target)>200:raise ToolRejected("运行目标不能为空且不得超过200字符")
         runner=args["runner"]
         if runner in {"python_script","node_script","powershell_script"}:
             path=self._workspace_path(target)
             expected={"python_script":".py","node_script":".js","powershell_script":".ps1"}[runner]
             if path.suffix.lower()!=expected:raise ToolRejected("脚本类型与所选运行器不匹配")
-        elif runner in {"python_unittest","python_pytest","pyinstaller"}:
+        elif runner in {"python_unittest","python_pytest"}:
             path=self._workspace_path(target,allow_directory=True)
-            if not path.is_dir():raise ToolRejected("测试/构建目标必须是授权工作区内的目录")
+            if path.is_file() and (path.suffix.lower()!=".py" or (runner=="python_unittest" and not path.name.lower().startswith("test"))):
+                raise ToolRejected("单文件测试目标须为工作区内的 Python 测试文件")
+            if not path.is_dir() and not path.is_file():raise ToolRejected("测试目标必须是授权工作区内的目录或 Python 测试文件")
+        elif runner=="pyinstaller":
+            path=self._workspace_path(target,allow_directory=True)
+            if not path.is_dir():raise ToolRejected("构建目标必须是授权工作区内的目录")
             if runner=="pyinstaller" and not list(path.glob("*.spec")) and not any((path/name).is_file() for name in ("main.py","launch.py","launch.pyw")):
                 raise ToolRejected("PyInstaller 目录缺少 spec 或明确 Python 入口")
         elif runner=="node_test":
@@ -495,7 +500,8 @@ class ComputerAgent:
         self._validate_runner(args);runner=args["runner"];target=args["target"];seconds=args["timeout_seconds"]
         root=self._workspace_path(target,allow_directory=runner in {"python_unittest","python_pytest","node_test","pyinstaller"})
         python=self._python_command() if runner in {"python_unittest","python_pytest","python_script","pyinstaller"} else None
-        if runner=="python_unittest":command=python+["-m","unittest","discover","-s",str(root),"-p","test*.py","-v"]
+        if runner=="python_unittest":
+            command=(python+[str(root)] if root.is_file() else python+["-m","unittest","discover","-s",str(root),"-p","test*.py","-v"])
         elif runner=="python_pytest":command=python+["-m","pytest","-q",str(root)]
         elif runner=="python_script":command=python+["-I",str(root)]
         elif runner=="node_test":command=[shutil.which("node") or "node","--test"]

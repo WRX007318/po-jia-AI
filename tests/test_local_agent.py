@@ -74,5 +74,10 @@ class LocalAgentSchemaTests(unittest.TestCase):
         value={"kind":"tool","action":"launch_app","args":{"app_id":"token","document":None}}
         self.assertEqual(validate_decision(value,{"launch_app"}),value)
 
+    def test_run_task_schema_requires_nonempty_bounded_target(self):
+        schema=decision_schema({"run_task"})["oneOf"][1]["properties"]["args"]["properties"]["target"]
+        self.assertEqual(schema["minLength"],1)
+        self.assertEqual(schema["maxLength"],200)
+
 
 if __name__=="__main__":unittest.main()
