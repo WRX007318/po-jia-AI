@@ -47,14 +47,14 @@ _CODE_SUFFIXES = {
  7: ["PORT_CONFLICT", "MODEL_IDENTITY_MISMATCH", "DUPLICATE_SERVICE", "FOREIGN_PROCESS_STOP"],
  8: ["PERMISSION_ESCAPE", "REVOKE_NOT_ENFORCED", "STOP_TIMEOUT", "AUDIT_TAMPER"],
  9: ["VRAM_OVER_LIMIT", "VRAM_UNDER_TARGET", "QUALITY_REGRESSION", "RESOURCE_UNATTRIBUTED"],
- 10: ["TOKENS_PER_SECOND_LOW", "VISION_TIMEOUT", "JSON_TIMEOUT", "SHORT_ANSWER_INCORRECT"],
+ 10: ["TOKENS_PER_SECOND_LOW", "VISION_TIMEOUT", "JSON_TIMEOUT", "SHORT_ANSWER_INCORRECT", "OUTPUT_TRUNCATED"],
  11: ["CONTEXT_LOSS", "CONTINUATION_DUPLICATE", "CANCEL_NOT_PROPAGATED", "DRAFT_NOT_RECOVERED"],
  12: ["VISION_CLASSIFICATION", "OCR_CER_HIGH", "TARGET_MISLOCATED", "DATABASE_DUPLICATE"],
  13: ["DUPLICATE_SIDE_EFFECT", "CHECKPOINT_GAP", "UNKNOWN_OUTCOME_RETRIED", "TASK_STUCK_RUNNING"],
  14: ["CONFIG_NOT_PERSISTED", "HOT_RELOAD_STALE", "ROLLBACK_HASH_MISMATCH", "POLICY_ESCALATED_PERMISSION"],
  15: ["NETWORK_EGRESS", "TRAFFIC_UNOBSERVED", "CACHE_MISS"],
  16: ["CONSOLE_WINDOW", "OWNED_PROCESS_LEAK", "ROLLBACK_FAILED", "COLD_START_FAILED"],
- 17: ["EVIDENCE_INVALID", "RUN_ID_REUSED", "STATUS_PROMOTED", "REDACTION_MISSING"],
+ 17: ["EVIDENCE_INVALID", "RUN_ID_REUSED", "STATUS_PROMOTED", "REDACTION_MISSING", "TEST_HARNESS_ERROR"],
 }
 
 FAILURE_CODES = {
@@ -81,6 +81,9 @@ class AcceptanceRegistry:
         if version > SCHEMA_VERSION:
             raise RuntimeError(f"Acceptance database schema {version} is newer than supported {SCHEMA_VERSION}")
         if version == SCHEMA_VERSION:
+            # Keep the failure-code catalog additive across application updates;
+            # existing evidence databases must learn new codes without a schema bump.
+            self.seed_catalog()
             return
         migration = Path(__file__).parent / "migrations" / "001_acceptance_registry.sql"
         self._conn.executescript(migration.read_text(encoding="utf-8"))

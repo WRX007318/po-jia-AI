@@ -1,0 +1,12 @@
+{
+  "run_id": "20261201T020903Z-ea8bbed543",
+  "test": "vision",
+  "passed": true,
+  "fixture": "synthetic_business.png",
+  "model": "Inkling-2-Mini-Uncensored-AD-IQ2_M.gguf",
+  "elapsed_seconds": 8.174,
+  "recognized_page_type": "业务订单管理",
+  "structured_elements": 1,
+  "human_review": false,
+  "gpu": "11153 MiB, 963 MiB, 97 %"
+}

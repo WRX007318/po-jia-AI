@@ -27,6 +27,8 @@ class AcceptanceRegistryTests(unittest.TestCase):
             self.assertTrue(row["human_decision"].strip())
             self.assertEqual(row["standard_version"], "STD V1.1")
         self.assertTrue(all(code.startswith(f"PA-{module:02d}-") for code, (module, _, _) in FAILURE_CODES.items()))
+        self.assertIn("PA-17-TEST_HARNESS_ERROR", FAILURE_CODES)
+        self.assertIn("PA-10-OUTPUT_TRUNCATED", FAILURE_CODES)
         self.assertEqual({row["module"] for row in self.registry._conn.execute("SELECT DISTINCT module FROM failure_codes")}, set(range(1, 18)))
 
     def test_failure_events_are_append_only_and_count_recurrence_across_retest(self):
@@ -68,8 +70,10 @@ class AcceptanceRegistryTests(unittest.TestCase):
         first = self.registry.start_run("abc123", {}, "registry-tests/1")
         second = self.registry.start_run("abc123", {}, "registry-tests/1")
         self.assertNotEqual(first, second)
+        self.registry._conn.execute("DELETE FROM failure_codes WHERE code='PA-10-OUTPUT_TRUNCATED'")
         self.registry.migrate()
         self.assertEqual(self.registry._conn.execute("SELECT COUNT(*) FROM acceptance_tests").fetchone()[0], 17)
+        self.assertEqual(self.registry._conn.execute("SELECT COUNT(*) FROM failure_codes WHERE code='PA-10-OUTPUT_TRUNCATED'").fetchone()[0], 1)
 
 
 if __name__ == "__main__":
